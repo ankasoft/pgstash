@@ -12,7 +12,7 @@
 **pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
 
 > [!IMPORTANT]
-> **Not ready for real data yet.** Full and incremental backups, `pg_dump` and restores work from the command line and are tested against PostgreSQL 17, 18 and 19. Scheduling, deleting old backups, the installer and the terminal UI are still to come. This page describes the planned first release. Watch the repository to hear when it lands.
+> **Not ready for real data yet.** Scheduled full and incremental backups, `pg_dump`, alerts and restores work from the command line and are tested against PostgreSQL 17, 18 and 19. The terminal UI is still to come. This page describes the planned first release. Watch the repository to hear when it lands.
 
 <p align="center">
   <img src="assets/tui-preview.svg" alt="Design preview of the status screen: three PostgreSQL servers, their last backups, and storage state" width="88%">
@@ -84,11 +84,11 @@ Backups form a short chain, so each one stays small:
 | Every 4 hours | the daily | 7 days |
 | Every 30 minutes, or 15 | the previous backup | 2 days |
 
-A daily `pg_dump` is kept for 7 days as well. Use it to restore a single table or move to another PostgreSQL version.
+A daily or weekly `pg_dump` can be added, and is kept for 7 days. Use it to restore a single table or move to another PostgreSQL version.
 
 Restoring takes at most 10 parts, or 18 with 15-minute backups. pgstash finds and downloads them for you.
 
-You turn on the deletion lock in your bucket: bucket locks on R2, Object Lock on AWS S3. Even someone with the server's storage credentials can't delete locked backups early.
+You turn on the [deletion lock](#protect-backups-from-deletion) in your bucket. Even someone with the server's storage credentials can't delete locked backups early.
 
 **In Docker**, the work runs in a separate short-lived container with its own limits, not inside your PostgreSQL container. **On a native install**, it runs as a systemd service.
 
@@ -116,7 +116,7 @@ pgstash sends no telemetry.
 - [x] Research, design and early tests on PostgreSQL 17, 18 and 19
 - [x] Back up to a real bucket and restore on an empty machine
 - [x] Incremental chain, `pg_dump`, compression choices
-- [ ] Scheduling, retention, alerts and a one-line installer
+- [x] Scheduling, retention, alerts and a one-line installer
 - [ ] Terminal UI
 - [ ] **First release**
 - [ ] Automatic restore tests
@@ -149,6 +149,43 @@ cp config.example.toml config.toml            # then edit it
 Run the tests with `go test ./...`. The end-to-end tests start their own PostgreSQL servers in Docker: `go test -tags integration ./test/integration`.
 
 How backups are stored, and how to restore them without pgstash, is described in [docs/format.md](docs/format.md).
+
+### Scheduled backups
+
+```sh
+sudo pgstash schedule on      # tests everything first, then starts the systemd timer
+sudo pgstash status           # last and next backups; fails if something is wrong
+sudo pgstash schedule off
+journalctl -u pgstash         # what happened
+```
+
+The timer starts pgstash every 15 minutes. If nothing is due, it reads two small local files and exits. Without systemd, use cron:
+
+```
+*/15 * * * * root /usr/local/bin/pgstash run 2>&1 | logger -t pgstash
+```
+
+Not included in physical backups: the content of `UNLOGGED` tables, which PostgreSQL leaves out. Add a dump if you need it.
+
+A full backup is the only one that puts real load on the server. It is taken at night only. While it uploads, small backups go on.
+
+Failures are reported by Telegram or webhook: once when a problem starts, once a day while it lasts, and when it is solved. A machine that is down can't report anything. Set `ping_url` to a service such as [Healthchecks](https://healthchecks.io), which notices when backups stop.
+
+### Protect backups from deletion
+
+pgstash deletes backups that are [no longer needed](docs/format.md#which-backups-are-deleted), so its access key has to be able to delete. A bucket lock keeps that key from deleting anything too early. On Cloudflare R2, open the bucket's settings and add one lock rule for each prefix. If you set `prefix` in the configuration, put it in front:
+
+| Prefix | Lock for |
+|---|---|
+| `full/` | 40 days |
+| `daily/` | 28 days |
+| `hourly4/` | 7 days |
+| `frequent/` | 3 days |
+| `dump/` | 7 days |
+
+Don't lock the whole bucket, and don't lock anything for longer than it is kept. Then test it with `pgstash check --locks`.
+
+On AWS S3, Object Lock works on versions of an object, and its default time applies to the whole bucket. Deleting only hides a locked object, so `check --locks` can't see the lock there. Add a lifecycle rule that removes old versions, and one for unfinished multipart uploads (R2 removes those by itself after 7 days). We have not tested this on AWS yet.
 
 ## Contributing
 
