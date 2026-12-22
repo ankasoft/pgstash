@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-label="CPU seconds per backup: pg_dump with gzip 3.32, pg_dump with zstd 1.17, full physical 0.65, incremental 0.13"><title>CPU seconds per backup: pg_dump with gzip 3.32, pg_dump with zstd 1.17, full physical 0.65, incremental 0.13</title>
+<rect x="0" y="0" width="900" height="300" rx="12" fill="#ffffff" />
+<text x="32" y="42" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="20" font-weight="600" fill="#191919" text-anchor="start" >CPU used by one backup, in seconds</text>
+<text x="32" y="66" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" font-weight="400" fill="#666666" text-anchor="start" >442 MB database, 2,000 random row updates between backups. Lower is better.</text>
+<text x="222" y="110" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#191919" text-anchor="end" >pg_dump, default gzip</text>
+<path d="M236 94h556.0a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-556.0z" fill="#b9c0c8"/>
+<text x="806.0" y="110" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#191919" text-anchor="start" >3.32</text>
+<text x="222" y="152" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#191919" text-anchor="end" >pg_dump, zstd:1</text>
+<path d="M236 136h193.3a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-193.3z" fill="#b9c0c8"/>
+<text x="443.3" y="152" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#191919" text-anchor="start" >1.17</text>
+<text x="222" y="194" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#191919" text-anchor="end" >Full physical backup</text>
+<path d="M236 178h105.6a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-105.6z" fill="#b9c0c8"/>
+<text x="355.6" y="194" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#191919" text-anchor="start" >0.65</text>
+<text x="222" y="236" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#191919" text-anchor="end" >Incremental backup</text>
+<path d="M236 220h17.9a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-17.9z" fill="#257de0"/>
+<text x="267.9" y="236" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#191919" text-anchor="start" >0.13</text>
+<rect x="235" y="86" width="1" height="164" rx="0" fill="#d5d9de" />
+<text x="32" y="282" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#666666" text-anchor="start" >PostgreSQL 18, server and client CPU, median of 3 runs. Encryption and upload not included.</text>
+</svg>

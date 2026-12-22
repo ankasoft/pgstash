@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="pgstash: PostgreSQL backups that stay out of your server&#x27;s way"><title>pgstash: PostgreSQL backups that stay out of your server&#x27;s way</title>
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d1622"/><stop offset="1" stop-color="#13243a"/></linearGradient></defs>
+<rect x="0" y="0" width="1280" height="420" rx="20" fill="url(#g)" />
+<rect x="72.0" y="116" width="72" height="12" rx="4" fill="#1757ac" />
+<rect x="80.0" y="99" width="56" height="12" rx="4" fill="#2370cd" />
+<rect x="88.0" y="82" width="40" height="12" rx="4" fill="#519ced" />
+<rect x="96.0" y="65" width="24" height="12" rx="4" fill="#9dc8f7" />
+<text x="164" y="122" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="68" font-weight="700" fill="#f2f5f9" text-anchor="start" >pgstash</text>
+<text x="72" y="196" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="36" font-weight="600" fill="#f2f5f9" text-anchor="start" >PostgreSQL backups that stay</text>
+<text x="72" y="240" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="36" font-weight="600" fill="#f2f5f9" text-anchor="start" >out of your server&#x27;s way.</text>
+<text x="72" y="290" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="400" fill="#9fb0c3" text-anchor="start" >Small incremental backups to R2 or S3, encrypted before</text>
+<text x="72" y="317" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="400" fill="#9fb0c3" text-anchor="start" >they leave the machine, restored from your terminal.</text>
+<rect x="72" y="346" width="112" height="32" rx="16" fill="#1b2f49" />
+<text x="128.0" y="367" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="500" fill="#cce3fd" text-anchor="middle" >no daemon</text>
+<rect x="194" y="346" width="172" height="32" rx="16" fill="#1b2f49" />
+<text x="280.0" y="367" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="500" fill="#cce3fd" text-anchor="middle" >PostgreSQL 17 to 19</text>
+<rect x="376" y="346" width="164" height="32" rx="16" fill="#1b2f49" />
+<text x="458.0" y="367" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="500" fill="#cce3fd" text-anchor="middle" >Docker or native</text>
+<rect x="550" y="346" width="124" height="32" rx="16" fill="#1b2f49" />
+<text x="612.0" y="367" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="500" fill="#cce3fd" text-anchor="middle" >open source</text>
+<text x="770" y="66" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#6b7d92" text-anchor="start" letter-spacing="1.5">WHAT GETS SENT</text>
+<rect x="770" y="90" width="430" height="56" rx="3" fill="#1757ac" />
+<text x="770" y="166" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#f2f5f9" text-anchor="start" >Weekly</text>
+<text x="878" y="166" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#9fb0c3" text-anchor="start" >full</text>
+<rect x="770" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<rect x="832" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<rect x="894" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<rect x="956" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<rect x="1018" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<rect x="1080" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<rect x="1142" y="190" width="30" height="34" rx="3" fill="#2370cd" />
+<text x="770" y="244" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#f2f5f9" text-anchor="start" >Daily</text>
+<text x="878" y="244" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#9fb0c3" text-anchor="start" >changes since the full</text>
+<rect x="770" y="268" width="16" height="26" rx="3" fill="#519ced" />
+<rect x="842" y="268" width="16" height="26" rx="3" fill="#519ced" />
+<rect x="914" y="268" width="16" height="26" rx="3" fill="#519ced" />
+<rect x="986" y="268" width="16" height="26" rx="3" fill="#519ced" />
+<rect x="1058" y="268" width="16" height="26" rx="3" fill="#519ced" />
+<rect x="1130" y="268" width="16" height="26" rx="3" fill="#519ced" />
+<text x="770" y="314" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#f2f5f9" text-anchor="start" >Every 4 h</text>
+<text x="878" y="314" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#9fb0c3" text-anchor="start" >changes since the daily</text>
+<rect x="770" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="788" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="806" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="824" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="842" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="860" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="878" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="896" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="914" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="932" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="950" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="968" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="986" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1004" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1022" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1040" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1058" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1076" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1094" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1112" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1130" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1148" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1166" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<rect x="1184" y="338" width="6" height="18" rx="3" fill="#9dc8f7" />
+<text x="770" y="376" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="600" fill="#f2f5f9" text-anchor="start" >Every 30 min</text>
+<text x="878" y="376" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#9fb0c3" text-anchor="start" >changes since the last one</text>
+</svg>

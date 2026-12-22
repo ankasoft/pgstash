@@ -1,0 +1,132 @@
+<p align="center">
+  <img src="assets/hero.svg" alt="pgstash: PostgreSQL backups that stay out of your server's way" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-pre--alpha-f2a600" alt="Status: pre-alpha">
+  <img src="https://img.shields.io/badge/PostgreSQL-17%20%7C%2018%20%7C%2019-336791?logo=postgresql&logoColor=white" alt="PostgreSQL 17, 18 and 19">
+  <img src="https://img.shields.io/badge/storage-R2%20%7C%20S3-257de0" alt="Storage: R2 and S3">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0aac23" alt="License: Apache 2.0"></a>
+</p>
+
+**pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
+
+> [!IMPORTANT]
+> **There is nothing to install yet.** The design is done, and the backup and restore steps have been tried with PostgreSQL's own tools on small databases. Encryption, uploads and the application itself come next. This page describes the planned first release. Watch the repository to hear when it lands.
+
+<p align="center">
+  <img src="assets/tui-preview.svg" alt="Design preview of the status screen: three PostgreSQL servers, their last backups, and storage state" width="88%">
+</p>
+
+## Why another backup tool?
+
+Good PostgreSQL backup tools exist. We wanted these four things in one of them:
+
+| | |
+|---|---|
+| 🪶 **Light on the server** | A systemd timer starts the job, and the process exits when it is done. The backup process has its own CPU, memory and disk speed limits. |
+| 🧱 **Small, frequent backups** | Uses the incremental backup built into PostgreSQL 17 and later. No WAL archiving to set up. |
+| 🔐 **A server that can't read its own backups** | Only the public key lives on the server. Someone who breaks in can't decrypt what is in the bucket. |
+| 🛟 **Restore as a first-class feature** | Pick a point in time from a list, see how much disk it needs, and open it next to the live database before you replace anything. |
+
+## How little work is it?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/cpu-dark.svg">
+  <img src="assets/cpu-light.svg" alt="CPU seconds per backup: pg_dump with gzip 3.32, pg_dump with zstd 1.17, full physical backup 0.65, incremental backup 0.13" width="100%">
+</picture>
+
+In this test an incremental backup used about **25 times less CPU** than a default `pg_dump`, and produced 7 MB instead of 62 MB.
+
+This is a small synthetic database in a container, measured with PostgreSQL's own tools. Your numbers depend on how much data changes between backups. We have not yet measured databases of hundreds of gigabytes.
+
+## How it compares
+
+| | **pgstash** <br><sub>planned</sub> | [Databasus](https://github.com/databasus/databasus) | [pgBackRest](https://pgbackrest.org) | [WAL-G](https://github.com/wal-g/wal-g) | [pg_back](https://github.com/orgrim/pg_back) | [dbk](https://github.com/tanzid64/tui-db-manager) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Interface** | Terminal UI, CLI | Web UI | CLI | CLI | CLI | Terminal UI, CLI |
+| **Runs without its own always-on service** | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| **Incremental backups** | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
+| **`pg_dump` backups** | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ |
+| **Public-key encryption** | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ |
+| **Built-in scheduling** | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ |
+| **Restore** | Pick from a list | Guided steps | Command | Command | Manual, with `pg_restore` | Pick from a list |
+| **Recovery to any second (PITR)** | Later | ✅ | ✅ | ✅ | ❌ | ❌ |
+| **Automatic restore tests** | Later | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **Available today** | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+<sub>Taken from each project's documentation in December 2026. ❌ means the feature is not offered, or we found no mention of it there. Something wrong or out of date? Please open an issue.</sub>
+
+### Pick something else if
+
+- **You can't lose more than a few minutes of data.** Use pgBackRest, WAL-G or Databasus. With pgstash, expect to lose up to 30 to 60 minutes.
+- **You want a web dashboard for many servers.** Use Databasus. pgstash manages only the machine it is installed on.
+- **You run PostgreSQL 16 or older**, or use extra tablespaces. The first release won't support either.
+- **You need backups today.** Every other tool in the table is available now.
+
+## How it works
+
+```mermaid
+flowchart LR
+    T([systemd timer]) --> B["pg_basebackup<br/>--incremental"]
+    U(["Terminal UI / CLI"]) --> B
+    PG[(PostgreSQL<br/>Docker or native)] --> B
+    B --> Z[compress<br/>zstd] --> E[encrypt<br/>age public key] --> S[("R2 / S3<br/>with deletion lock")]
+    S -. your private key .-> V[verify every part] --> C[combine] --> O[open beside<br/>the live database]
+```
+
+Backups form a short chain, so each one stays small:
+
+| Layer | Contains changes since | Kept for |
+|---|---|---|
+| Weekly full | everything | 40 days |
+| Daily | the weekly full | 28 days |
+| Every 4 hours | the daily | 7 days |
+| Every 30 minutes, or 15 | the previous backup | 2 days |
+
+A daily `pg_dump` is kept for 7 days as well. Use it to restore a single table or move to another PostgreSQL version.
+
+Restoring takes at most 10 parts, or 18 with 15-minute backups. pgstash finds and downloads them for you.
+
+You turn on the deletion lock in your bucket: bucket locks on R2, Object Lock on AWS S3. Even someone with the server's storage credentials can't delete locked backups early.
+
+**In Docker**, the work runs in a separate short-lived container with its own limits, not inside your PostgreSQL container. **On a native install**, it runs as a systemd service.
+
+## Built around restores that go wrong
+
+We tried to break restores before writing the tool. These cases shaped the design:
+
+| What we saw | What pgstash does |
+|---|---|
+| One damaged byte in an older backup passed `pg_combinebackup` without an error. | Verifies every part **before** combining. |
+| A restored copy with its original Debian-style config opened the **live** data directory. | Starts the copy with a config it generates itself, never the one from the backup. |
+| `pg_restore -l` reported a cut-off dump as fine. | Never counts it as verification. |
+| A restored tablespace went back to its **original** path at startup. | Refuses servers with extra tablespaces for now, and checks before every backup. |
+| A killed `pg_dump` in a shell pipeline still returned success. | Checks every step, and publishes a backup only when all of them succeed. |
+
+## Your backups outlive this tool
+
+Backups use standard formats: PostgreSQL's own backup files, `zstd` and [`age`](https://age-encryption.org). The documentation will explain how to restore them by hand, without pgstash.
+
+pgstash sends no telemetry.
+
+## Roadmap
+
+- [x] Research, design and early tests on PostgreSQL 17, 18 and 19
+- [ ] Back up to a real bucket and restore on an empty machine
+- [ ] Incremental chain, `pg_dump`, compression choices
+- [ ] Scheduling, retention, alerts and a one-line installer
+- [ ] Terminal UI
+- [ ] **First release**
+- [ ] Automatic restore tests
+- [ ] Continuous WAL archiving for point-in-time recovery
+
+## Contributing
+
+The most useful help right now is experience. If a PostgreSQL restore has ever failed on you, [open an issue](https://github.com/ankasoft/pgstash/issues) and tell us what happened.
+
+## License
+
+[Apache 2.0](LICENSE)
+
+<sub>PostgreSQL is a trademark of the PostgreSQL Community Association of Canada. pgstash is an independent project.</sub>
