@@ -193,17 +193,20 @@ func TestStorageOutage(t *testing.T) {
 	b, _ := os.ReadFile(s.config)
 	os.WriteFile(s.config, []byte(strings.Replace(string(b), "max_attempts = 4", "", 1)), 0o600)
 	p.max = p.sent + 3<<20
-	go func() {
-		for !p.isDown() {
-			time.Sleep(10 * time.Millisecond)
-		}
-		time.Sleep(8 * time.Second)
-		p.setDown(false)
-	}()
+	p.recover(8 * time.Second)
 	second := s.backup()
 	only(first, second)
-	if _, err := s.newMachine("postgres").restore(s.keys[0], second); err != nil {
-		t.Fatal(err)
+
+	// Nor a restore: the download continues where it stopped.
+	p.mu.Lock()
+	p.back = 3 << 20
+	p.mu.Unlock()
+	p.recover(8 * time.Second)
+	start := time.Now()
+	s.pgstash("restore", s.name, "--config", s.config, "--key", s.keys[0], "--backup", second, "--docker-image", "postgres:18",
+		"--to", filepath.Join(s.dir, "restored"), "--min-free-gb", "0.5")
+	if d := time.Since(start); d < 8*time.Second {
+		t.Errorf("the outage did not happen: restored in %s", d)
 	}
 }
 

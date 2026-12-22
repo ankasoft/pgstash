@@ -12,7 +12,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -340,6 +339,7 @@ type proxy struct {
 	down bool
 	sent int64
 	max  int64 // go down after this many uploaded bytes, 0 for never
+	back int64 // the same for downloaded bytes, counted down
 	open map[net.Conn]bool
 }
 
@@ -373,6 +373,17 @@ func (p *proxy) setDown(v bool) {
 	}
 }
 
+// recover ends the next outage after d.
+func (p *proxy) recover(d time.Duration) {
+	go func() {
+		for !p.isDown() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(d)
+		p.setDown(false)
+	}()
+}
+
 func (p *proxy) isDown() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.down }
 
 func (p *proxy) serve(c net.Conn) {
@@ -390,7 +401,29 @@ func (p *proxy) serve(c net.Conn) {
 	p.open[c], p.open[up] = true, true
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); delete(p.open, c); delete(p.open, up); p.mu.Unlock() }()
-	go func() { io.Copy(c, up); c.Close() }()
+	go func() {
+		defer c.Close()
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := up.Read(buf)
+			if n > 0 {
+				p.mu.Lock()
+				cut := p.back > 0 && p.back <= int64(n)
+				p.back = max(0, p.back-int64(n))
+				p.mu.Unlock()
+				if cut {
+					p.setDown(true)
+					return
+				}
+				if _, err := c.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := c.Read(buf)

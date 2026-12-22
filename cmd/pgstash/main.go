@@ -171,6 +171,7 @@ func list(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	answerSoon(c, 8)
 	r, err := c.Repo()
 	if err != nil {
 		return err
@@ -222,6 +223,14 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The list should answer soon, but a long download has to ride out an
+	// outage just like a backup.
+	quick := *c
+	answerSoon(&quick, 8)
+	lister, err := quick.Repo()
+	if err != nil {
+		return err
+	}
 	r, err := c.Repo()
 	if err != nil {
 		return err
@@ -230,7 +239,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	ms, bad, err := r.List(ctx, pos[0])
+	ms, bad, err := lister.List(ctx, pos[0])
 	if err != nil {
 		return err
 	}
@@ -276,6 +285,14 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	return nil
 }
 
+// answerSoon limits retries where someone is waiting for the answer. A
+// scheduled backup rides out much longer outages.
+func answerSoon(c *config.Config, attempts int) {
+	if c.Storage.MaxAttempts == 0 {
+		c.Storage.MaxAttempts = attempts
+	}
+}
+
 func pick(ms []*repo.Manifest, id string) (*repo.Manifest, error) {
 	if len(ms) == 0 {
 		return nil, errors.New("there are no backups of this server")
@@ -317,9 +334,7 @@ func check(ctx context.Context, args []string) error {
 		note = " (only one key; add a recovery key in case you lose it)"
 	}
 	report("encryption keys", err, note)
-	if c.Storage.MaxAttempts == 0 {
-		c.Storage.MaxAttempts = 3 // answer quickly here
-	}
+	answerSoon(c, 3)
 	r, err := c.Repo()
 	if err == nil {
 		note, err = checkStorage(ctx, r)

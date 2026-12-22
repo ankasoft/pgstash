@@ -113,7 +113,7 @@ pgstash sends no telemetry.
 ## Roadmap
 
 - [x] Research, design and early tests on PostgreSQL 17, 18 and 19
-- [ ] Back up to a real bucket and restore on an empty machine
+- [x] Back up to a real bucket and restore on an empty machine
 - [ ] Incremental chain, `pg_dump`, compression choices
 - [ ] Scheduling, retention, alerts and a one-line installer
 - [ ] Terminal UI

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -46,7 +48,30 @@ type S3 struct {
 }
 
 // NewS3 returns a store for the given bucket. It makes no requests.
-func NewS3(c S3Config) *S3 {
+func NewS3(c S3Config) *S3 { return newS3(c, nil) }
+
+// NewS3Via is for tests: it signs requests for the real endpoint, but sends
+// them as plain HTTP to the proxy at addr.
+func NewS3Via(c S3Config, addr string) *S3 {
+	return newS3(c, func(r *http.Request) { r.URL.Scheme, r.URL.Host = "http", addr })
+}
+
+type redirect struct {
+	change func(*http.Request)
+	next   interface {
+		Do(*http.Request) (*http.Response, error)
+	}
+}
+
+func (t redirect) Do(r *http.Request) (*http.Response, error) {
+	if r.Host == "" {
+		r.Host = r.URL.Host
+	}
+	t.change(r)
+	return t.next.Do(r)
+}
+
+func newS3(c S3Config, change func(*http.Request)) *S3 {
 	attempts := c.MaxAttempts
 	if attempts == 0 {
 		// Starting a large upload again costs the server far more than waiting,
@@ -55,6 +80,10 @@ func NewS3(c S3Config) *S3 {
 	}
 	hc := awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
 		t.ResponseHeaderTimeout = 2 * time.Minute
+		if t.TLSClientConfig == nil {
+			t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		t.TLSClientConfig.RootCAs = systemAndBundledRoots()
 	})
 	client := s3.New(s3.Options{
 		Region:       c.Region,
@@ -64,6 +93,16 @@ func NewS3(c S3Config) *S3 {
 		Retryer: retry.NewStandard(func(o *retry.StandardOptions) {
 			o.MaxAttempts = attempts
 			o.MaxBackoff = 20 * time.Second
+			// The default limiter gives up long before MaxAttempts.
+			o.RateLimiter = ratelimit.None
+			// Waiting doesn't fix a certificate.
+			o.Retryables = append([]retry.IsErrorRetryable{retry.IsErrorRetryableFunc(func(err error) aws.Ternary {
+				var ce *tls.CertificateVerificationError
+				if errors.As(err, &ce) {
+					return aws.FalseTernary
+				}
+				return aws.UnknownTernary
+			})}, o.Retryables...)
 		}),
 		// The SDK adds CRC32 trailers by default, which not every compatible
 		// service accepts. We send Content-MD5 instead, and verify SHA-256
@@ -73,6 +112,9 @@ func NewS3(c S3Config) *S3 {
 	}, func(o *s3.Options) {
 		if c.Endpoint != "" {
 			o.BaseEndpoint = aws.String(c.Endpoint)
+		}
+		if change != nil {
+			o.HTTPClient = redirect{change, hc}
 		}
 	})
 	return &S3{client: client, bucket: c.Bucket}
