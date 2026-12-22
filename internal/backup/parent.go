@@ -62,7 +62,11 @@ func chooseParent(dir, class string, ms []*repo.Manifest, i *pg.Info, server str
 	}
 	marks := marked(i.Slots, server)
 	ms = slices.Clone(ms)
-	slices.SortStableFunc(ms, func(a, b *repo.Manifest) int { return strings.Compare(root(a)+a.ID, root(b)+b.ID) })
+	order := map[string]int{}
+	for i, m := range ms {
+		order[m.ID] = i
+	}
+	slices.SortStableFunc(ms, func(a, b *repo.Manifest) int { return order[root(a)] - order[root(b)] })
 	reason := "there is none yet"
 	first := true
 	for _, m := range slices.Backward(ms) {

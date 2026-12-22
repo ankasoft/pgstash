@@ -29,8 +29,8 @@ type Scan struct {
 	Broken []*Manifest
 	// Bad says why each broken backup and each unusable manifest is bad.
 	Bad []BadBackup
-	// Unread is true if a manifest could not be read or understood. It may
-	// need other backups, so nothing can be deleted safely.
+	// Unread is true if the manifest of a physical backup could not be read or
+	// understood. It may need other backups, so none can be deleted safely.
 	Unread bool
 
 	// Stored says when the newest object of each location was stored, and Clock
@@ -111,7 +111,7 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 			errs[i] = errors.New("another backup has the same ID")
 		}
 		if errs[i] != nil {
-			s.Unread = true
+			s.Unread = s.Unread || found[i].ref.Class != ClassDump
 			s.Bad = append(s.Bad, BadBackup{found[i].key, errs[i]})
 			continue
 		}
@@ -142,9 +142,24 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		}
 		s.Usable = append(s.Usable, m)
 	}
-	sort.Slice(s.Usable, func(i, j int) bool { return s.Usable[i].ID < s.Usable[j].ID })
+	slices.SortFunc(s.Usable, func(a, b *Manifest) int {
+		if c := s.started(a).Compare(s.started(b)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 	r.cleanCache(server, known)
 	return s, nil
+}
+
+// started returns when a backup began. If the clock was ahead then, it is when
+// storage received the backup. Otherwise it would stay the newest one for long.
+func (s *Scan) started(m *Manifest) time.Time {
+	t, stored := IDTime(m.ID), s.Stored[m.Ref()]
+	if t.After(stored.Add(time.Minute)) {
+		return stored
+	}
+	return t
 }
 
 // complete checks that a backup has all its objects, from a list of them.

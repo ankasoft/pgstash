@@ -25,6 +25,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/restore"
 	"github.com/ankasoft/pgstash/internal/runner"
+	"github.com/ankasoft/pgstash/internal/store"
 )
 
 // version is set at build time.
@@ -287,7 +288,11 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major(), m.Class == repo.ClassDump); err != nil {
 		return err
 	}
-	if release, err := lister.Pin(ctx, m); err != nil {
+	release, err := lister.Pin(ctx, m)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("backup %s has just been deleted, because it was too old", m.ID)
+	}
+	if err != nil {
 		log.Warn("could not mark the backup as being restored. If it is about to expire, it may be deleted before the download ends", "error", err)
 	} else {
 		defer release()

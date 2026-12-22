@@ -18,25 +18,57 @@ const maxPin = 3 * 24 * time.Hour
 
 func (r *Repo) pins(server string) string { return r.Prefix + "restoring/" + server + "/" }
 
+const renewPin = 12 * time.Hour
+
 // Pin protects a backup from being deleted until release is called.
 func (r *Repo) Pin(ctx context.Context, m *Manifest) (release func(), err error) {
-	key := r.pins(m.Server) + m.ID + "/" + NewID(time.Now())
-	w, err := r.Store.Create(ctx, key)
+	key, err := r.pin(ctx, m)
 	if err != nil {
 		return nil, err
 	}
+	// It may have been deleted just before.
+	if _, err := r.Store.Stat(ctx, r.dir(m.Class, m.Server, m.ID)+ManifestName); err != nil {
+		r.unpin(ctx, key)
+		return nil, err
+	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(renewPin)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				r.unpin(ctx, key)
+				return
+			case <-t.C:
+				if next, err := r.pin(ctx, m); err == nil {
+					r.unpin(ctx, key)
+					key = next
+				}
+			}
+		}
+	}()
+	return func() { close(stop); <-stopped }, nil
+}
+
+func (r *Repo) pin(ctx context.Context, m *Manifest) (key string, err error) {
+	key = r.pins(m.Server) + m.ID + "/" + NewID(time.Now())
+	w, err := r.Store.Create(ctx, key)
+	if err != nil {
+		return "", err
+	}
 	if _, err := io.WriteString(w, "This backup is being restored.\n"); err != nil {
 		w.Abort()
-		return nil, err
+		return "", err
 	}
-	if err := w.Commit(); err != nil {
-		return nil, err
-	}
-	return func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		r.Store.Delete(ctx, key)
-	}, nil
+	return key, w.Commit()
+}
+
+func (r *Repo) unpin(ctx context.Context, key string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	r.Store.Delete(ctx, key)
 }
 
 // Pinned returns the IDs of the backups that are being restored, and the pins

@@ -22,9 +22,15 @@ const day = 24 * time.Hour
 // longer than the rule says.
 const Grace = day
 
-// quietLimit stops deleting backups when new ones have stopped arriving. The old
-// ones are then the only ones.
-const quietLimit = 3 * day
+// Nothing is deleted while no new backups arrive: the old ones are then the only
+// ones. It also takes a while after a long break. The server may have been set up
+// again in between, and the first backups may be of an empty database.
+const (
+	quietPhysical = 3 * day
+	quietDumps    = 10 * day // they may be weekly
+	longBreak     = 10 * day
+	settle        = 7 * day
+)
 
 // orphanAge is how long nothing must have arrived at a location without a
 // manifest before it is removed. It has to be longer than one object takes.
@@ -34,47 +40,55 @@ const orphanAge = 3 * day
 // delete something before that needs attention.
 const lockSlack = 3 * day
 
-// ErrQuiet means that backups have stopped arriving.
-var ErrQuiet = errors.New("old backups are kept for now, because no new one arrived in the last days")
-
 // Plan returns the backups to delete. A backup is always deleted before those it
 // depends on. Pinned backups are being restored.
 //
 // All ages come from the storage service's clock. Its time is taken from the
-// newest object, so nothing expires while nothing arrives.
-func Plan(s *repo.Scan, p Policy, pinned map[string]bool) ([]*repo.Manifest, error) {
+// newest object, so nothing expires while nothing arrives. held says why some
+// backups are kept although they expired.
+func Plan(s *repo.Scan, p Policy, pinned map[string]bool) (out []*repo.Manifest, held []string, err error) {
 	if s.Unread {
-		return nil, unread(s)
+		return nil, nil, unread(s)
+	}
+	all := append(slices.Clone(s.Usable), s.Broken...)
+	byID := map[string]*repo.Manifest{}
+	for _, m := range all {
+		byID[m.ID] = m
 	}
 	needed := map[string]bool{}
-	need := func(m *repo.Manifest) {
+	var need func(m *repo.Manifest)
+	need = func(m *repo.Manifest) {
+		if needed[m.ID] {
+			return
+		}
 		needed[m.ID] = true
 		for _, a := range m.Ancestors {
-			needed[a.ID] = true
+			if byID[a.ID] != nil { // a broken manifest may name only some of them
+				need(byID[a.ID])
+			}
 		}
 	}
 	// Whatever the age, the newest of each class stays.
 	newest := map[string]*repo.Manifest{}
-	var last time.Time
 	for _, m := range s.Usable {
 		newest[m.Class] = m
-		if t := s.Stored[m.Ref()]; t.After(last) {
-			last = t
-		}
 	}
 	for _, m := range newest {
 		need(m)
 	}
-	if s.Clock.Sub(last) > quietLimit {
-		return nil, ErrQuiet
+	hold := map[bool]bool{} // by whether it is a dump
+	for _, dump := range []bool{false, true} {
+		if why := unsettled(s, dump); why != "" {
+			hold[dump] = true
+			held = append(held, why)
+		}
 	}
-	all := append(slices.Clone(s.Usable), s.Broken...)
 	for _, m := range all {
-		if pinned[m.ID] || !expired(s, p, m.Ref(), Grace) {
+		if hold[m.Class == repo.ClassDump] || pinned[m.ID] || !expired(s, p, m.Ref(), Grace) {
 			need(m)
 		}
 	}
-	out := slices.DeleteFunc(all, func(m *repo.Manifest) bool { return needed[m.ID] })
+	out = slices.DeleteFunc(all, func(m *repo.Manifest) bool { return needed[m.ID] })
 	// Whatever depends on a backup has a longer chain than the backup itself.
 	sort.Slice(out, func(i, j int) bool {
 		if a, b := len(out[i].Ancestors), len(out[j].Ancestors); a != b {
@@ -82,7 +96,37 @@ func Plan(s *repo.Scan, p Policy, pinned map[string]bool) ([]*repo.Manifest, err
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, nil
+	return out, held, nil
+}
+
+// unsettled says why no physical backups, or no dumps, can be deleted for now.
+func unsettled(s *repo.Scan, dump bool) string {
+	what, quiet := "backups", quietPhysical
+	if dump {
+		what, quiet = "dumps", quietDumps
+	}
+	var times []time.Time
+	for _, m := range s.Usable {
+		if (m.Class == repo.ClassDump) == dump {
+			times = append(times, s.Stored[m.Ref()])
+		}
+	}
+	if len(times) == 0 {
+		return ""
+	}
+	slices.SortFunc(times, func(a, b time.Time) int { return b.Compare(a) }) // newest first
+	if s.Clock.Sub(times[0]) > quiet {
+		return "old " + what + " are kept, because no new one arrived lately"
+	}
+	for i, t := range times[1:] {
+		if s.Clock.Sub(times[i]) >= settle {
+			break
+		}
+		if times[i].Sub(t) > longBreak {
+			return "old " + what + " are kept for some days, because new ones arrive again only since " + times[i].Local().Format("2006-01-02 15:04")
+		}
+	}
+	return ""
 }
 
 func expired(s *repo.Scan, p Policy, ref repo.Ref, extra time.Duration) bool {
@@ -158,13 +202,12 @@ func Apply(ctx context.Context, r *repo.Repo, server string, p Policy, active []
 		}
 	}
 
-	out, err := Plan(s, p, pinned)
-	if errors.Is(err, ErrQuiet) {
-		log.Warn(err.Error())
-		err = nil
-	}
+	out, held, err := Plan(s, p, pinned)
 	if err != nil {
 		return res, err
+	}
+	for _, why := range held {
+		log.Warn(why)
 	}
 	blocked := map[string]bool{}
 	for _, m := range out {
@@ -172,8 +215,10 @@ func Apply(ctx context.Context, r *repo.Repo, server string, p Policy, active []
 			continue
 		}
 		// A restore may have started in the meantime.
-		if pinned, _, err = r.Pinned(ctx, server, s.Clock); err != nil {
-			return res, err
+		if !dryRun {
+			if pinned, _, err = r.Pinned(ctx, server, s.Clock); err != nil {
+				return res, err
+			}
 		}
 		for _, x := range s.Usable {
 			if pinned[x.ID] {

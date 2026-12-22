@@ -31,7 +31,7 @@ Next to the classes there are two more prefixes. Neither may have a bucket lock:
 - `check/` holds a test object while `pgstash check` runs.
 - `restoring/<server>/<backup-id>/` holds a small object while that backup is being
   restored, on whatever machine. Old backups are not deleted while they are
-  restored. If the object is left behind, it stops counting after 3 days.
+  restored. It is renewed every 12 hours, and stops counting after 3 days.
 
 A location without a `manifest.json` is an upload that failed or is still running.
 It is deleted when nothing has been added to it for 3 days.
@@ -114,8 +114,10 @@ one day. All of these stay:
 
 - every backup that a remaining one needs
 - the newest usable backup of each class, however old it is
-- all backups, if no new one has arrived for 3 days
-- all backups, if there is a manifest that pgstash can't read, for example from a
+- physical backups, if no new one has arrived for 3 days. For dumps it is 10 days
+- everything for 7 more days, if new backups arrive again after a break of more than
+  10 days. The server may have been set up again and may still be empty
+- all physical backups, if one has a manifest that pgstash can't read, for example from a
   newer version
 
 Age is measured with the clock of the storage service, not of the server.

@@ -103,7 +103,7 @@ func TestPlan(t *testing.T) {
 	never := func(string) bool { return false }
 	ms := simulate(100, never)
 	now := epoch.Add(100 * day)
-	del, err := Plan(scan(now, ms), policy, nil)
+	del, _, err := Plan(scan(now, ms), policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestPlan(t *testing.T) {
 		}
 	}
 	// It is stable: nothing more to delete right away.
-	if again, err := Plan(scan(now, left), policy, nil); err != nil || len(again) > 0 {
+	if again, _, err := Plan(scan(now, left), policy, nil); err != nil || len(again) > 0 {
 		t.Errorf("the second run deletes %d more, %v", len(again), err)
 	}
 }
@@ -145,7 +145,7 @@ func TestPlanWithRandomFailures(t *testing.T) {
 					known = append(known, m)
 				}
 			}
-			del, err := Plan(scan(now, known), policy, nil)
+			del, _, err := Plan(scan(now, known), policy, nil)
 			if err != nil {
 				continue
 			}
@@ -158,43 +158,67 @@ func TestPlanNeverEmptiesStorage(t *testing.T) {
 	ms := simulate(10, func(string) bool { return false })
 	last := ms[len(ms)-1]
 	// Nothing has arrived for years but failed uploads.
-	if del, err := Plan(scan(epoch.Add(5000*day), ms), policy, nil); !errors.Is(err, ErrQuiet) || len(del) > 0 {
-		t.Errorf("deleted %d backups although none arrived lately: %v", len(del), err)
+	if del, held, err := Plan(scan(epoch.Add(5000*day), ms), policy, nil); len(held) != 1 || len(del) > 0 || err != nil {
+		t.Errorf("deleted %d backups although none arrived lately: %v, %v", len(del), held, err)
 	}
-	// Also when the first one after a long time has just arrived.
-	late := backup(repo.ClassFrequent, epoch.Add(5000*day), last)
-	all := append(slices.Clone(ms), late)
-	del, err := Plan(scan(epoch.Add(5000*day), all), policy, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	left := check(t, all, del)
-	if !slices.Contains(left, late) || len(left) < len(late.Ancestors)+1 {
-		t.Error("the newest chain did not survive")
+	// The server was set up again, and is empty so far. Its first backups must
+	// not push out the old ones before someone had time to restore them.
+	all := slices.Clone(ms)
+	for i := range 10 {
+		now := epoch.Add(time.Duration(60+i) * day)
+		all = append(all, backup(repo.ClassFull, now, nil))
+		del, held, err := Plan(scan(now, all), policy, nil)
+		if err != nil || (len(del) == 0) != (i < 7) || (len(held) == 1) != (i < 7) {
+			t.Errorf("day %d after a long break: deletes %d, %v, %v", i, len(del), held, err)
+		}
+		check(t, all, del)
 	}
 	soon := scan(epoch.Add(12*day), ms)
-	del, err = Plan(soon, policy, nil)
+	del, _, err := Plan(soon, policy, nil)
 	if err != nil || len(del) == 0 {
 		t.Fatalf("this test needs something to delete: %v", err)
 	}
 	// Someone is restoring one of them.
-	again, err := Plan(soon, policy, map[string]bool{del[0].ID: true})
+	again, _, err := Plan(soon, policy, map[string]bool{del[0].ID: true})
 	if err != nil || len(again) >= len(del) || !slices.Contains(check(t, ms, again), del[0]) {
 		t.Errorf("a backup that is being restored would be deleted: %v", err)
 	}
 	// A manifest from a newer version may need any backup.
 	soon.Unread, soon.Bad = true, []repo.BadBackup{{Key: "the/key", Err: errors.New("the reason")}}
-	if del, err := Plan(soon, policy, nil); err == nil || len(del) > 0 || !strings.Contains(err.Error(), "the/key: the reason") {
+	if del, _, err := Plan(soon, policy, nil); err == nil || len(del) > 0 || !strings.Contains(err.Error(), "the/key: the reason") {
 		t.Errorf("deleted backups without knowing all manifests: %v", err)
 	}
 	// Physical backups have failed for two months while dumps went on.
 	dumps := append(slices.Clone(ms), backup(repo.ClassDump, epoch.Add(70*day), nil))
-	del, err = Plan(scan(epoch.Add(70*day), dumps), policy, nil)
+	del, _, err = Plan(scan(epoch.Add(70*day), dumps), policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if left := check(t, dumps, del); !slices.Contains(left, last) || len(left) < len(last.Ancestors)+2 {
-		t.Errorf("the last physical backup is gone, %d left", len(left))
+	if left := check(t, dumps, del); !slices.Contains(left, last) || len(del) > 0 {
+		t.Errorf("%d physical backups are gone", len(del))
+	}
+	// A broken manifest that names only part of a chain.
+	broken := backup(repo.ClassFrequent, epoch.Add(12*day), nil)
+	i := slices.IndexFunc(ms, func(m *repo.Manifest) bool { return m.Class == repo.ClassFrequent && len(m.Ancestors) > 3 })
+	broken.Ancestors = []repo.Ref{ms[i].Ancestors[0], ms[i].Ref()}
+	odd := scan(epoch.Add(12*day), ms)
+	odd.Broken = []*repo.Manifest{broken}
+	odd.Stored[broken.Ref()] = odd.Clock
+	if del, _, err = Plan(odd, policy, nil); err != nil || !slices.Contains(check(t, ms, del), ms[i]) {
+		t.Errorf("broken manifest: %v", err)
+	}
+}
+
+func TestWeeklyDumps(t *testing.T) {
+	var ms []*repo.Manifest
+	for i := range 10 {
+		ms = append(ms, backup(repo.ClassDump, epoch.Add(time.Duration(i)*7*day), nil))
+	}
+	for d := range 6 {
+		del, held, err := Plan(scan(epoch.Add(time.Duration(63+d)*day), ms), policy, nil)
+		if err != nil || len(held) > 0 || len(del) < 8 || len(del) > 9 {
+			t.Errorf("day %d: deletes %d, %v, %v", d, len(del), held, err)
+		}
 	}
 }
 
@@ -218,11 +242,12 @@ type bucket struct {
 	lockedStore
 	mem *store.Memory
 	r   *repo.Repo
+	p   Policy
 	key *age.X25519Identity
 }
 
 func newBucket(t *testing.T) *bucket {
-	b := &bucket{T: t, mem: store.NewMemory()}
+	b := &bucket{T: t, mem: store.NewMemory(), p: policy}
 	b.lockedStore = lockedStore{Store: b.mem, locked: func(string) bool { return false }}
 	b.r = &repo.Repo{Store: &b.lockedStore, Prefix: "p/", CacheDir: t.TempDir()}
 	b.key, _ = age.GenerateX25519Identity()
@@ -246,6 +271,14 @@ func (b *bucket) publish(m *repo.Manifest) *repo.Manifest {
 	return m
 }
 
+// steady publishes backups that are not expired, so that there is no long break.
+func (b *bucket) steady(now time.Time) {
+	b.Helper()
+	for d := 35; d > 0; d -= 9 {
+		b.publish(backup(repo.ClassFull, now.Add(-time.Duration(d)*day), nil))
+	}
+}
+
 func (b *bucket) put(at time.Time, key string) {
 	b.mem.Now = func() time.Time { return at }
 	w, _ := b.mem.Create(b.Context(), key)
@@ -256,7 +289,7 @@ func (b *bucket) put(at time.Time, key string) {
 func (b *bucket) count() int { l, _ := b.mem.List(b.Context(), ""); return len(l) }
 
 func (b *bucket) apply(dry bool, active ...string) (Result, error) {
-	return Apply(b.Context(), b.r, "prod", policy, active, dry, quiet)
+	return Apply(b.Context(), b.r, "prod", b.p, active, dry, quiet)
 }
 
 func (b *bucket) mustApply(dry bool, active ...string) Result {
@@ -273,6 +306,7 @@ func TestApply(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	old := b.publish(backup(repo.ClassFull, now.Add(-42*day), nil))
 	oldDaily := b.publish(backup(repo.ClassDaily, now.Add(-41*day), old))
+	b.steady(now)
 	full := b.publish(backup(repo.ClassFull, now.Add(-5*day), nil))
 	daily := b.publish(backup(repo.ClassDaily, now.Add(-day), full))
 	b.publish(backup(repo.ClassFrequent, now, daily))
@@ -299,7 +333,7 @@ func TestApply(t *testing.T) {
 	if !strings.HasSuffix(b.log[0], oldDaily.ID+"/manifest.json") || !strings.HasSuffix(b.log[2], old.ID+"/manifest.json") {
 		t.Errorf("wrong order: %v", b.log)
 	}
-	if ms, bad, err := b.r.List(t.Context(), "prod"); err != nil || len(ms) != 3 || len(bad) != 0 {
+	if ms, bad, err := b.r.List(t.Context(), "prod"); err != nil || len(ms) != 7 || len(bad) != 0 {
 		t.Errorf("%d backups, bad %v, %v", len(ms), bad, err)
 	}
 }
@@ -308,6 +342,7 @@ func TestLocksMayLastALittleLonger(t *testing.T) {
 	b := newBucket(t)
 	now := time.Now().UTC()
 	b.publish(backup(repo.ClassFull, now.Add(-42*day), nil))
+	b.steady(now)
 	b.publish(backup(repo.ClassFull, now, nil))
 	b.locked = func(string) bool { return true }
 	if res := b.mustApply(false); res.Refused != 1 || res.Deleted != 0 {
@@ -327,12 +362,18 @@ func TestWrongClockOnThisMachine(t *testing.T) {
 	if res := b.mustApply(false); res.Deleted != 0 {
 		t.Errorf("%+v", res)
 	}
+	// After the clock was put right, that backup must not count as the newest.
+	last := b.publish(backup(repo.ClassFull, now.Add(time.Hour), nil))
+	if ms, _, err := b.r.List(t.Context(), "prod"); err != nil || ms[len(ms)-1].ID != last.ID {
+		t.Errorf("%s is not the newest one, %v", last.ID, err)
+	}
 }
 
 func TestIncompleteBackupDoesNotReplaceAGoodOne(t *testing.T) {
 	b := newBucket(t)
 	now := time.Now().UTC()
-	good := b.publish(backup(repo.ClassFull, now.Add(-50*day), nil))
+	b.p = Policy{repo.ClassFull: day, repo.ClassDaily: day}
+	good := b.publish(backup(repo.ClassFull, now.Add(-60*time.Hour), nil))
 	bad := b.publish(backup(repo.ClassFull, now.Add(-day), nil))
 	b.publish(backup(repo.ClassDaily, now, bad))
 	b.publish(backup(repo.ClassDump, now, nil))
@@ -352,6 +393,7 @@ func TestRestoreAndPruneAtTheSameTime(t *testing.T) {
 	full := b.publish(backup(repo.ClassFull, now.Add(-50*day), nil))
 	daily := b.publish(backup(repo.ClassDaily, now.Add(-50*day), full))
 	other := b.publish(backup(repo.ClassFull, now.Add(-49*day), nil))
+	b.steady(now)
 	b.publish(backup(repo.ClassFull, now, nil))
 	b.publish(backup(repo.ClassDaily, now, full)) // so that daily is not the newest
 	release, err := b.r.Pin(t.Context(), daily)
@@ -374,6 +416,9 @@ func TestRestoreAndPruneAtTheSameTime(t *testing.T) {
 	if res := b.mustApply(false); res.Deleted != 1 {
 		t.Errorf("old pin: %+v", res)
 	}
+	if _, err := b.r.Pin(t.Context(), other); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("pinned a backup that is gone: %v", err)
+	}
 	if l, _ := b.mem.List(t.Context(), "p/restoring/"); len(l) != 0 {
 		t.Errorf("pins are left: %v", l)
 	}
@@ -385,6 +430,7 @@ func TestPinDuringPrune(t *testing.T) {
 	now := time.Now().UTC()
 	first := b.publish(backup(repo.ClassFull, now.Add(-50*day), nil))
 	second := b.publish(backup(repo.ClassFull, now.Add(-49*day), nil))
+	b.steady(now)
 	b.publish(backup(repo.ClassFull, now, nil))
 	b.locked = func(k string) bool {
 		if strings.Contains(k, first.ID+"/manifest") {
