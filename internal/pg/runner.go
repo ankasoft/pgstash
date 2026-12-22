@@ -30,6 +30,15 @@ type Tool struct {
 	// As is the account that owns the mounted files, if it isn't ours. Root in
 	// a container without capabilities can't read other accounts' files.
 	As *Owner
+	// Warn receives what a successful program wrote to its error output.
+	Warn func(string)
+}
+
+func (t Tool) finish(ctx context.Context, err error, stderr string) error {
+	if err == nil && stderr != "" && t.Warn != nil {
+		t.Warn(stderr)
+	}
+	return toolError(ctx, t.Name, err, stderr)
 }
 
 // ServerOptions describes a restored data directory to start.

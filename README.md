@@ -12,7 +12,7 @@
 **pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
 
 > [!IMPORTANT]
-> **Not ready for real data yet.** Full and incremental backups and restores work from the command line and are tested against PostgreSQL 17, 18 and 19. Scheduling, deleting old backups, the installer and the terminal UI are still to come. This page describes the planned first release. Watch the repository to hear when it lands.
+> **Not ready for real data yet.** Full and incremental backups, `pg_dump` and restores work from the command line and are tested against PostgreSQL 17, 18 and 19. Scheduling, deleting old backups, the installer and the terminal UI are still to come. This page describes the planned first release. Watch the repository to hear when it lands.
 
 <p align="center">
   <img src="assets/tui-preview.svg" alt="Design preview of the status screen: three PostgreSQL servers, their last backups, and storage state" width="88%">
@@ -115,8 +115,7 @@ pgstash sends no telemetry.
 
 - [x] Research, design and early tests on PostgreSQL 17, 18 and 19
 - [x] Back up to a real bucket and restore on an empty machine
-- [x] Incremental chain and compression choices
-- [ ] `pg_dump` backups
+- [x] Incremental chain, `pg_dump`, compression choices
 - [ ] Scheduling, retention, alerts and a one-line installer
 - [ ] Terminal UI
 - [ ] **First release**
@@ -142,6 +141,7 @@ cp config.example.toml config.toml            # then edit it
 ./pgstash check --config config.toml
 ./pgstash backup production --config config.toml                  # full
 ./pgstash backup production --config config.toml --class daily    # changes only
+./pgstash backup production --config config.toml --class dump     # pg_dump
 ./pgstash restore production --config config.toml \
     --key key.txt --to ./restored --docker-image postgres:18
 ```

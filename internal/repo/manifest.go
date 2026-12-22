@@ -26,6 +26,10 @@ const (
 	ClassDaily    = "daily"    // since the last full backup
 	ClassHourly4  = "hourly4"  // since the last daily or full backup
 	ClassFrequent = "frequent" // since the last backup of any class
+
+	// ClassDump is a logical backup, made with pg_dump. It has nothing to do
+	// with the chain of the others.
+	ClassDump = "dump"
 )
 
 // Classes lists the physical backup classes, longest kept first.
@@ -49,7 +53,7 @@ type Manifest struct {
 	Class       string     `json:"class"`
 	Ancestors   []Ref      `json:"ancestors,omitempty"` // needed to restore this one; full backup first, parent last
 	StartedAt   time.Time  `json:"started_at"`
-	EndedAt     time.Time  `json:"ended_at"` // the moment the backup restores to
+	EndedAt     time.Time  `json:"ended_at"` // the moment a physical backup restores to
 	UploadedAt  time.Time  `json:"uploaded_at"`
 	Postgres    Postgres   `json:"postgres"`
 	Encryption  Encryption `json:"encryption"`
@@ -181,7 +185,7 @@ func (m *Manifest) validate() error {
 		return fmt.Errorf("manifest has an invalid backup ID %q", m.ID)
 	case !ValidServerName(m.Server):
 		return fmt.Errorf("manifest has an invalid server name %q", m.Server)
-	case !slices.Contains(Classes, m.Class):
+	case m.Class != ClassDump && !slices.Contains(Classes, m.Class):
 		return fmt.Errorf("manifest has an unknown class %q", m.Class)
 	case m.Encryption.Scheme != "age":
 		return fmt.Errorf("manifest has an unknown encryption scheme %q", m.Encryption.Scheme)
@@ -210,6 +214,12 @@ func (m *Manifest) validate() error {
 }
 
 func (m *Manifest) validateChain() error {
+	if m.Class == ClassDump {
+		if len(m.Ancestors) > 0 {
+			return errors.New("manifest lists ancestors for a dump")
+		}
+		return nil
+	}
 	if (m.Class == ClassFull) != (len(m.Ancestors) == 0) {
 		return fmt.Errorf("manifest lists %d ancestors for a %s backup", len(m.Ancestors), m.Class)
 	}

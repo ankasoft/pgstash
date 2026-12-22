@@ -51,7 +51,8 @@ func (n *Native) Run(ctx context.Context, t Tool) error {
 	cmd.Env = append(os.Environ(), t.Env...)
 	cmd.Env = append(cmd.Env, "LC_MESSAGES=C")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = t.Stdin, t.Stdout, &errs
-	return toolError(ctx, t.Name, cmd.Run(), errs.String())
+	err = cmd.Run()
+	return t.finish(ctx, err, errs.String())
 }
 
 // Reap normally finds nothing: the guard stops programs together with pgstash.

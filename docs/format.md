@@ -20,6 +20,7 @@ The format is not frozen until the first release.
 - `<class>` is `full`, `daily`, `hourly4`, `frequent` or `dump`. It comes first
   because Cloudflare R2 applies bucket locks by key prefix, and each class is
   kept for a different time.
+- `dump` holds logical backups, all others are physical.
 - `<server>` is the name from the configuration file.
 - `<backup-id>` is a UTC timestamp followed by random characters, for example
   `20261222T143000Z-k3v9x2ma`. Every attempt gets a new one. A locked object
@@ -40,6 +41,17 @@ objects in order gives one ordinary `age` file.
 The extension of an archive names its compression: `.zst`, `.lz4`, `.gz`, or
 nothing after `.tar`. Only the data follows the `compression` setting. WAL and
 the manifest use zstd, except that `gzip` applies to WAL as well.
+
+A `dump` consists of other files:
+
+| File | Content |
+|---|---|
+| `globals.sql.zst` | Roles and tablespaces from `pg_dumpall --globals-only` |
+| `db0001.dump`, ... | One database each, from `pg_dump --format=custom`, compressed by `pg_dump` itself |
+| `databases.json.zst` | Which file holds which database. It is encrypted because names can be sensitive |
+
+Each database is dumped as of the moment its turn came, so two databases can
+differ by the time the first one took.
 
 ## Chains
 
@@ -136,6 +148,10 @@ pg_verifybackup combined
 Don't skip `pg_verifybackup` on the parts. `pg_combinebackup` doesn't notice
 damaged blocks.
 
-Before you start PostgreSQL, read `postgresql.conf` and
-`postgresql.auto.conf` in the data directory. They come from the original server and may point to
+For a `dump`, decrypt every file with `age` and load `globals.sql` with `psql`. Then
+load the databases with `pg_restore --create -d template1`, using the same or a
+newer PostgreSQL version.
+
+Before you start PostgreSQL on a restored data directory, read its `postgresql.conf` and
+`postgresql.auto.conf`. They come from the original server and may point to
 its data directory, archive command or primary.

@@ -109,11 +109,20 @@ func (c Conn) SQL(ctx context.Context, r Runner, script string) (string, error) 
 	return out.String(), err
 }
 
-// Supported explains why a server can't be backed up, or returns nil.
-func (i *Info) Supported() error {
-	switch major := i.VersionNum / 10000; {
-	case major < 17 || major > 19:
+// SupportedVersion explains why no backup is possible, or returns nil.
+func (i *Info) SupportedVersion() error {
+	if major := i.VersionNum / 10000; major < 17 || major > 19 {
 		return fmt.Errorf("PostgreSQL %d is not supported; pgstash works with 17, 18 and 19", major)
+	}
+	return nil
+}
+
+// Supported explains why a physical backup is not possible, or returns nil.
+func (i *Info) Supported() error {
+	if err := i.SupportedVersion(); err != nil {
+		return err
+	}
+	switch {
 	case i.InRecovery:
 		return errors.New("this server is a standby; back up the primary instead")
 	case len(i.Tablespaces) > 0:
@@ -210,8 +219,9 @@ func ReadBackupManifest(r io.Reader) (*BackupManifest, error) {
 }
 
 // CheckVersion makes sure the available programs match a backup. PostgreSQL
-// can only open a data directory of its own major version.
-func CheckVersion(ctx context.Context, r Runner, major int) error {
+// can only open a data directory of its own major version, but newer programs
+// can read older dumps.
+func CheckVersion(ctx context.Context, r Runner, major int, newerIsFine bool) error {
 	var out bytes.Buffer
 	if err := r.Run(ctx, Tool{Name: "pg_verifybackup", Args: []string{"--version"}, Stdout: &out}); err != nil {
 		return err
@@ -224,7 +234,8 @@ func CheckVersion(ctx context.Context, r Runner, major int) error {
 	if digits < 0 {
 		digits = len(f[2])
 	}
-	if got := f[2][:digits]; got != strconv.Itoa(major) {
+	got, _ := strconv.Atoi(f[2][:digits])
+	if got != major && !(newerIsFine && got > major) {
 		return fmt.Errorf("this backup needs the programs of PostgreSQL %d, but these are version %s", major, f[2])
 	}
 	return nil

@@ -216,7 +216,7 @@ func (r *Repo) List(ctx context.Context, server string) ([]*Manifest, []BadBacku
 		return nil, nil, fmt.Errorf("invalid server name %q", server)
 	}
 	var keys []string
-	for _, class := range Classes {
+	for _, class := range append(slices.Clone(Classes), ClassDump) {
 		objs, err := r.Store.List(ctx, r.Prefix+class+"/"+server+"/")
 		if err != nil {
 			return nil, nil, fmt.Errorf("list backups: %w", err)
@@ -314,6 +314,11 @@ func Follows(parent, child *Manifest) error {
 		return fmt.Errorf("backup %s does not follow %s", child.ID, parent.ID)
 	}
 	return nil
+}
+
+// Physical leaves out dumps.
+func Physical(ms []*Manifest) []*Manifest {
+	return slices.DeleteFunc(slices.Clone(ms), func(m *Manifest) bool { return m.Class == ClassDump })
 }
 
 // Chain returns the backups needed to restore m, full backup first and m last.

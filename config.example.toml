@@ -51,3 +51,15 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # checkpoint = "spread"       # "fast" starts sooner but writes more at once
 # compression = "zstd:1"      # up to zstd:19, lz4, gzip:1 to gzip:9, or none
 # min_free_gb = 5             # stop rather than fill the disk
+
+# For "pgstash backup <server> --class dump". The user must be able to read
+# everything, including password hashes, so a second one is a good idea:
+#
+#   create role pgstash_dump login password '...';
+#   grant pg_read_all_data to pgstash_dump;
+#
+# It also needs a pg_hba.conf line for normal connections and a line in
+# password_file. With row-level security, add the BYPASSRLS attribute.
+# dump_user = "pgstash_dump"  # the same as user if not set
+# dump_exclude = ["scratch"]  # databases to leave out
+# dump_max_minutes = 180      # a running dump holds back VACUUM

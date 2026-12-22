@@ -36,7 +36,8 @@ const usage = `pgstash backs up PostgreSQL to S3 compatible storage.
 Usage:
   pgstash keygen <file>                    create a private key, print its public key
   pgstash check [server]                   test the configuration, storage and servers
-  pgstash backup <server> [--class CLASS]  take a full, daily, hourly4 or frequent backup
+  pgstash backup <server> [--class CLASS]  take a full, daily, hourly4 or frequent backup,
+                                           or a dump made with pg_dump
   pgstash list <server>                    list the backups of a server
   pgstash restore <server> [flags]         restore a backup into a new directory
   pgstash version
@@ -137,13 +138,13 @@ func keygen(args []string) error {
 func runBackup(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
-	class := fs.String("class", repo.ClassFull, "`class` of the backup. full is complete; daily, hourly4 and frequent store what changed since the last full, the last daily, and the last backup of any class")
+	class := fs.String("class", repo.ClassFull, "`class` of the backup. full is complete; daily, hourly4 and frequent store what changed since the last full, the last daily, and the last backup of any class. dump uses pg_dump")
 	pos, err := parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(repo.Classes, *class) {
-		return usageError{fmt.Sprintf("unknown class %q; use %s", *class, strings.Join(repo.Classes, ", "))}
+	if classes := append(slices.Clone(repo.Classes), repo.ClassDump); !slices.Contains(classes, *class) {
+		return usageError{fmt.Sprintf("unknown class %q; use %s", *class, strings.Join(classes, ", "))}
 	}
 	c, err := config.Load(*cfg)
 	if err != nil {
@@ -191,7 +192,11 @@ func list(ctx context.Context, args []string) error {
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 		fmt.Fprintln(w, "ID\tRESTORES TO\tCLASS\tPARTS\tPOSTGRES\tSTORED")
 		for _, m := range ms {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", m.ID, m.EndedAt.Local().Format("2006-01-02 15:04:05"), m.Class, len(m.Ancestors)+1, m.Postgres.Version, fsutil.Size(m.StoredBytes()))
+			at := m.EndedAt
+			if m.Class == repo.ClassDump {
+				at = m.StartedAt // each database is dumped as of the moment its turn came
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", m.ID, at.Local().Format("2006-01-02 15:04:05"), m.Class, len(m.Ancestors)+1, m.Postgres.Version, fsutil.Size(m.StoredBytes()))
 		}
 		w.Flush()
 	}
@@ -209,7 +214,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	cfg := fs.String("config", defaultConfig, "configuration `file`; only its [storage] section is needed")
 	to := fs.String("to", "", "new `directory` for the restored data (required)")
 	key := fs.String("key", "", "private key `file` (required)")
-	id := fs.String("backup", "latest", "backup `ID`, or latest")
+	id := fs.String("backup", "latest", "backup `ID`, latest, or latest-dump. A dump is only downloaded and checked")
 	image := fs.String("docker-image", "", "use the PostgreSQL programs of this Docker `image`")
 	bin := fs.String("bin-dir", "", "use the PostgreSQL programs in this `directory`")
 	minFree := fs.Float64("min-free-gb", 5, "free disk space to leave, in `GB`")
@@ -267,10 +272,25 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	if *image != "" {
 		runner = &pg.Docker{Image: *image, Scope: "restore:" + abs}
 	}
-	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major()); err != nil {
+	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major(), m.Class == repo.ClassDump); err != nil {
 		return err
 	}
 	start := time.Now()
+	if m.Class == repo.ClassDump {
+		res, err := restore.FetchDump(ctx, r, m, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30))}, log)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Downloaded %s from %s to %s in %s.\n\n", m.ID, m.Server, res.Dir, time.Since(start).Round(time.Second))
+		for _, d := range res.Databases {
+			fmt.Printf("%s  %s\n", d.File, d.Name)
+		}
+		fmt.Printf("\nNo server was changed. To load everything into a NEW, empty server, run these as its\nsuperuser. An error about the superuser's own role is normal.\n\n")
+		for _, c := range res.Commands() {
+			fmt.Printf("  %s\n", c)
+		}
+		return nil
+	}
 	res, err := restore.Run(ctx, r, chain, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30)), NoStart: *noStart}, log)
 	if err != nil {
 		return err
@@ -306,8 +326,13 @@ func pick(ms []*repo.Manifest, id string) (*repo.Manifest, error) {
 	if len(ms) == 0 {
 		return nil, errors.New("there are no backups of this server")
 	}
-	if id == "latest" {
-		return ms[len(ms)-1], nil
+	if id == "latest" || id == "latest-dump" {
+		for _, m := range slices.Backward(ms) {
+			if (m.Class == repo.ClassDump) == (id == "latest-dump") {
+				return m, nil
+			}
+		}
+		return nil, errors.New("there is no such backup of this server; see pgstash list")
 	}
 	for _, m := range ms {
 		if m.ID == id {

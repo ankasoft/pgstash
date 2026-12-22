@@ -64,6 +64,11 @@ type Server struct {
 	Checkpoint      string  `toml:"checkpoint"`
 	Compression     string  `toml:"compression"`
 	MinFreeGB       float64 `toml:"min_free_gb"`
+
+	// For pg_dump.
+	DumpUser       string   `toml:"dump_user"` // user if empty
+	DumpExclude    []string `toml:"dump_exclude"`
+	DumpMaxMinutes int      `toml:"dump_max_minutes"`
 }
 
 var (
@@ -139,6 +144,8 @@ func (s *Server) check() error {
 	or(&s.Host, "127.0.0.1")
 	or(&s.Port, 5432)
 	or(&s.User, "postgres")
+	or(&s.DumpUser, s.User)
+	or(&s.DumpMaxMinutes, 180)
 	or(&s.Database, "postgres")
 	or(&s.Checkpoint, "spread")
 	or(&s.Compression, "zstd:1")
@@ -156,8 +163,8 @@ func (s *Server) check() error {
 		return errors.New(`max_rate must look like "100M"`)
 	case !memRE.MatchString(s.Memory):
 		return errors.New(`memory must look like "512m"`)
-	case s.CPUs < 0 || s.MinFreeGB < 0:
-		return errors.New("cpus and min_free_gb must not be negative")
+	case s.CPUs < 0 || s.MinFreeGB < 0 || s.DumpMaxMinutes < 0:
+		return errors.New("cpus, min_free_gb and dump_max_minutes must not be negative")
 	case s.DockerContainer != "" && s.BinDir != "":
 		return errors.New("bin_dir is only for native installs, not with docker_container")
 	}

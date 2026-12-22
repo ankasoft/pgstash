@@ -43,7 +43,7 @@ func containerName() string {
 
 func (d *Docker) common(name string) []string {
 	args := []string{"--name", name, "--label", d.label(), "--pull", "never", "--init",
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "local", "-e", "LC_MESSAGES=C"}
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-e", "LC_MESSAGES=C"}
 	if d.CPUs > 0 {
 		args = append(args, "--cpus", strconv.FormatFloat(d.CPUs, 'f', -1, 64))
 	}
@@ -74,7 +74,8 @@ func (d *Docker) Run(ctx context.Context, t Tool) error {
 	if t.As != nil {
 		as = *t.As
 	}
-	args := append([]string{"run", "--rm", "--user", fmt.Sprintf("%d:%d", as.UID, as.GID)}, d.common(name)...)
+	// Without a log driver Docker doesn't write a copy of the output to disk.
+	args := append([]string{"run", "--rm", "--log-driver", "none", "--user", fmt.Sprintf("%d:%d", as.UID, as.GID)}, d.common(name)...)
 	if d.Network == "" {
 		args = append(args, "--network", "none")
 	} else {
@@ -105,7 +106,7 @@ func (d *Docker) Run(ctx context.Context, t Tool) error {
 	if ctx.Err() != nil {
 		remove(name) // it may have been created after the first attempt
 	}
-	return toolError(ctx, t.Name, err, errs.String())
+	return t.finish(ctx, err, errs.String())
 }
 
 func remove(name string) {
@@ -155,7 +156,7 @@ func (d *Docker) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 		return nil, err
 	}
 	i := &dockerInstance{name: containerName(), superuser: o.Superuser, exited: make(chan struct{})}
-	args := append([]string{"run", "-d", "--network", "none", "--tmpfs", "/tmp:mode=1777",
+	args := append([]string{"run", "-d", "--log-driver", "local", "--network", "none", "--tmpfs", "/tmp:mode=1777",
 		"--user", fmt.Sprintf("%d:%d", o.Owner.UID, o.Owner.GID), "--mount", bind(Mount{Path: o.DataDir}), "--workdir", "/tmp"}, d.common(i.name)...)
 	args = append(args, "--entrypoint", "postgres", d.Image)
 	args = append(args, serverArgs(o, "/tmp")...)
