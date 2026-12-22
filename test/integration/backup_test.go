@@ -76,6 +76,10 @@ func TestRestoreWithDocker(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(to, "PG_VERSION")); err != nil || strings.TrimSpace(string(b)) != "18" {
 		t.Fatalf("%q %v", b, err)
 	}
+	out = s.pgstash("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", to+"-files", "--docker-image", "postgres:18", "--min-free-gb", "0.5", "--no-start")
+	if _, err := os.Stat(filepath.Join(to+"-files", "postgresql.auto.conf")); err != nil || !strings.Contains(out, "not started") {
+		t.Fatalf("--no-start: %v\n%s", err, out)
+	}
 	if _, err := s.try("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", to, "--docker-image", "postgres:18"); err == nil || !strings.Contains(err.Error(), "is not empty") {
 		t.Fatalf("restoring over existing data: %v", err)
 	}
@@ -265,7 +269,7 @@ func TestUnsupportedServers(t *testing.T) {
 	s.writeConfig(s3Addr, "")
 	b, _ := os.ReadFile(s.config)
 	os.WriteFile(s.config, []byte(strings.Replace(string(b), "min_free_gb = 0.5", "min_free_gb = 9000000", 1)), 0o600)
-	refused("min_free_gb")
+	refused("configured minimum")
 	s.writeConfig(s3Addr, "")
 
 	s.sql("alter role backup noreplication")

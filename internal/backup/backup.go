@@ -105,6 +105,11 @@ func Run(ctx context.Context, c *config.Config, s *config.Server, r *repo.Repo, 
 		return nil, err
 	}
 
+	// Find out about unreachable storage before putting load on the server.
+	if err := r.Reachable(ctx); err != nil {
+		return nil, fmt.Errorf("storage: %w", err)
+	}
+
 	started := time.Now().UTC().Truncate(time.Second)
 	m := &repo.Manifest{
 		ToolVersion: version, ID: repo.NewID(started), Server: s.Name, Class: repo.ClassFull, StartedAt: started,
@@ -176,26 +181,12 @@ func removeLeftovers(dir string, log *slog.Logger) error {
 
 func baseBackup(ctx context.Context, t *Target, job string) error {
 	s := t.Server
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	floor := int64(s.MinFreeGB * (1 << 30))
-	if err := checkFree(job, floor); err != nil {
+	if err := fsutil.CheckFree(job, floor); err != nil {
 		return err
 	}
-	go func() {
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				if err := checkFree(job, floor); err != nil {
-					cancel(err)
-				}
-			}
-		}
-	}()
+	ctx, cancel := fsutil.WatchFree(ctx, job, floor)
+	defer cancel()
 	args := []string{
 		"-D", job, "-Ft", "-X", "stream", "-Z", "client-" + s.Compression, "-c", s.Checkpoint,
 		"--no-password", "--label", "pgstash",
@@ -206,17 +197,6 @@ func baseBackup(ctx context.Context, t *Target, job string) error {
 		args = append(args, "--max-rate", s.MaxRate)
 	}
 	return t.Runner.Run(ctx, pg.Tool{Name: "pg_basebackup", Args: args, Env: t.Conn.Env(), Mounts: append(t.Conn.Mounts(), pg.Mount{Path: job})})
-}
-
-func checkFree(path string, floor int64) error {
-	free, err := fsutil.Free(path)
-	if err != nil {
-		return err
-	}
-	if free < floor {
-		return fmt.Errorf("only %s free on the disk of %s, and min_free_gb keeps %s", fsutil.Size(free), path, fsutil.Size(floor))
-	}
-	return nil
 }
 
 // checkSpool makes sure the backup has exactly the files we know how to

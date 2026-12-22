@@ -27,6 +27,9 @@ type Tool struct {
 	Mounts []Mount
 	Stdin  io.Reader
 	Stdout io.Writer
+	// As is the account that owns the mounted files, if it isn't ours. Root in
+	// a container without capabilities can't read other accounts' files.
+	As *Owner
 }
 
 // ServerOptions describes a restored data directory to start.

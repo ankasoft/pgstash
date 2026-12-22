@@ -207,6 +207,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	image := fs.String("docker-image", "", "use the PostgreSQL programs of this Docker `image`")
 	bin := fs.String("bin-dir", "", "use the PostgreSQL programs in this `directory`")
 	minFree := fs.Float64("min-free-gb", 5, "free disk space to leave, in `GB`")
+	noStart := fs.Bool("no-start", false, "verify the files, but don't start the restored server or read its tables")
 	pos, err := parse(fs, args, 1, 1)
 	if err != nil {
 		return err
@@ -252,11 +253,16 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 	start := time.Now()
-	res, err := restore.Run(ctx, r, m, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30))}, log)
+	res, err := restore.Run(ctx, r, m, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30)), NoStart: *noStart}, log)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("Restored %s from %s in %s.\n", m.ID, m.Server, time.Since(start).Round(time.Second))
+	if res.Report == nil {
+		fmt.Printf("Every file is intact. The server was not started.\n\nData directory:  %s\n", res.Dir)
+		fmt.Println("Its configuration comes from the original server and may point to that server's\ndata directory, archive or primary. Review it before you start PostgreSQL.")
+		return nil
+	}
 	fmt.Printf("Read %d rows in %d tables of %d databases without errors.\n\n", res.Report.Rows, res.Report.Relations, res.Report.Databases)
 	for _, w := range res.Report.Warnings {
 		fmt.Printf("PostgreSQL warned:\n%s\n\n", w)

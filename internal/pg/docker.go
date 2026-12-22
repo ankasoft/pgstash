@@ -70,7 +70,11 @@ func checkMount(p string) error {
 
 func (d *Docker) Run(ctx context.Context, t Tool) error {
 	name := containerName()
-	args := append([]string{"run", "--rm", "--user", fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())}, d.common(name)...)
+	as := Owner{os.Geteuid(), os.Getegid()}
+	if t.As != nil {
+		as = *t.As
+	}
+	args := append([]string{"run", "--rm", "--user", fmt.Sprintf("%d:%d", as.UID, as.GID)}, d.common(name)...)
 	if d.Network == "" {
 		args = append(args, "--network", "none")
 	} else {

@@ -37,13 +37,16 @@ type Options struct {
 	Identities []age.Identity
 	Runner     pg.Runner
 	MinFree    int64
+	// NoStart stops after pg_verifybackup and leaves the files as they were on
+	// the original server.
+	NoStart bool
 }
 
 // Result describes a finished restore.
 type Result struct {
 	Dir      string
 	Files    []string // configuration from the backup that was set aside
-	Report   Report
+	Report   *Report  // nil if the server was not started
 	StartCmd string
 }
 
@@ -54,9 +57,26 @@ type Report struct {
 	Warnings             []string
 }
 
-// Run restores a full backup. The target directory appears only after the
-// restored server has started and all of its tables could be read.
+// Run restores a full backup. The target directory appears only after every
+// check has passed.
 func Run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+	watched, cancel := fsutil.WatchFree(ctx, existingParent(o.Target), o.MinFree)
+	defer cancel()
+	res, err := run(watched, r, m, o, log)
+	if cause := context.Cause(watched); err != nil && ctx.Err() == nil && cause != nil {
+		return nil, fmt.Errorf("restore stopped: %w", cause)
+	}
+	return res, err
+}
+
+func existingParent(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		p = a
+	}
+	return filepath.Dir(p)
+}
+
+func run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
 	target, err := filepath.Abs(o.Target)
 	if err != nil {
 		return nil, err
@@ -99,8 +119,16 @@ func Run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *sl
 	}
 
 	log.Info("verifying every file")
-	if err := o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: []string{"--quiet", work}, Mounts: []pg.Mount{{Path: work, ReadOnly: true}}}); err != nil {
+	if err := o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: []string{"--quiet", work}, Mounts: []pg.Mount{{Path: work, ReadOnly: true}}, As: &owner}); err != nil {
 		return nil, err
+	}
+	if o.NoStart {
+		unix.Sync()
+		if err := os.Rename(work, target); err != nil {
+			return nil, err
+		}
+		done = true
+		return &Result{Dir: target}, nil
 	}
 
 	saved, err := setAside(work)
@@ -113,7 +141,7 @@ func Run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *sl
 	log.Info("starting the restored server without network and reading all tables")
 	rep, err := tryOut(ctx, o.Runner, work, m, owner)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("every file of the backup is intact, but the restored server failed the test. If it needs an extension at startup, restore with --no-start and start it yourself: %w", err)
 	}
 	// The generated files name the directory, which is about to change.
 	if err := writeConfig(work, target, owner); err != nil {
@@ -125,7 +153,7 @@ func Run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *sl
 	}
 	done = true
 	return &Result{
-		Dir: target, Files: saved, Report: *rep,
+		Dir: target, Files: saved, Report: rep,
 		StartCmd: fmt.Sprintf("postgres -D '%s' -c config_file='%s'", target, filepath.Join(target, confFile)),
 	}, nil
 }
@@ -268,7 +296,8 @@ func writeConfig(dir, final string, owner pg.Owner) error {
 	conf := strings.Join([]string{
 		"# Written by pgstash. The configuration in this backup came from the original",
 		"# server and may point to its data directory, archive or primary. Review it",
-		"# before you use it.",
+		"# before you use it. This file is only for looking at the restored data: it",
+		"# turns autovacuum off and uses little memory. Don't run production with it.",
 		"data_directory = " + q(final),
 		"hba_file = " + q(filepath.Join(final, hbaFile)),
 		"ident_file = " + q(filepath.Join(final, identFile)),

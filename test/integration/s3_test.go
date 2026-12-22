@@ -8,6 +8,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/ankasoft/pgstash/internal/store"
@@ -55,5 +60,51 @@ func TestS3Multipart(t *testing.T) {
 	}
 	if _, err := st.Stat(ctx, "multipart/aborted"); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("aborted object: %v", err)
+	}
+}
+
+// The reply to a successful upload gets lost, and the retry is refused, as it
+// would be for an object that is locked against changes.
+func TestS3LostReply(t *testing.T) {
+	t.Parallel()
+	target, _ := url.Parse("http://" + s3Addr)
+	rp := httputil.NewSingleHostReverseProxy(target)
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		finishes := r.Method == "PUT" && !r.URL.Query().Has("partNumber") || r.Method == "POST" && r.URL.Query().Has("uploadId")
+		if !finishes {
+			rp.ServeHTTP(w, r)
+			return
+		}
+		mu.Lock()
+		again := seen[r.URL.Path]
+		seen[r.URL.Path] = true
+		mu.Unlock()
+		if again {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		rp.ServeHTTP(httptest.NewRecorder(), r)
+		c, _, _ := w.(http.Hijacker).Hijack()
+		c.Close()
+	}))
+	defer srv.Close()
+	st := store.NewS3(store.S3Config{Endpoint: srv.URL, Region: "auto", Bucket: bucket, PathStyle: true, AccessKeyID: accessKey, SecretAccessKey: secretKey, MaxAttempts: 4})
+	for name, size := range map[string]int{"small": 100, "large": 16<<20 + 5} {
+		w, _ := st.Create(context.Background(), "lost/"+name)
+		if _, err := w.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Commit(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A refusal without an object in storage is still an error.
+	seen["/"+bucket+"/lost/never"] = true
+	w, _ := st.Create(context.Background(), "lost/never")
+	w.Write([]byte("x"))
+	if err := w.Commit(); err == nil {
+		t.Error("a refused upload reported success")
 	}
 }

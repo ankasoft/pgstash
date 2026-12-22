@@ -39,6 +39,15 @@ func (r *Repo) dir(class, server, id string) string {
 	return r.Prefix + class + "/" + server + "/" + id + "/"
 }
 
+// Reachable checks that storage answers and accepts our credentials.
+func (r *Repo) Reachable(ctx context.Context) error {
+	_, err := r.Store.Stat(ctx, r.Prefix+"check/"+NewID(time.Now()))
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
 // Writer uploads the files of one backup. Nothing is visible to readers until
 // Publish succeeds.
 type Writer struct {

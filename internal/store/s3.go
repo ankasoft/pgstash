@@ -167,15 +167,19 @@ func (w *s3Writer) Commit() error {
 			MultipartUpload: &types.CompletedMultipartUpload{Parts: w.parts},
 		})
 	}
-	if err != nil {
+	// Don't trust the reply alone, in either direction. If the reply to a
+	// successful request is lost, the retry fails: a locked object can't be
+	// written again, and a finished upload no longer exists. Nobody else writes
+	// to this key, and storage has checked the MD5 of what it received, so an
+	// object of the right size is ours.
+	o, serr := w.s.Stat(w.ctx, w.key)
+	if err != nil && (serr != nil || o.Size != w.size) {
 		return fmt.Errorf("finish upload of %s: %w", w.key, err)
 	}
-	w.done, w.buf = true, nil
-	// Don't trust the reply alone: check that the object is there.
-	o, err := w.s.Stat(w.ctx, w.key)
-	if err != nil {
-		return fmt.Errorf("check uploaded object %s: %w", w.key, err)
+	if serr != nil {
+		return fmt.Errorf("check uploaded object %s: %w", w.key, serr)
 	}
+	w.done, w.buf = true, nil
 	if o.Size != w.size {
 		return fmt.Errorf("uploaded object %s has %d bytes, expected %d", w.key, o.Size, w.size)
 	}
