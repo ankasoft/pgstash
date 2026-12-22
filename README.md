@@ -12,7 +12,7 @@
 **pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
 
 > [!IMPORTANT]
-> **Not ready for real data yet.** Full backups and restores work from the command line and are tested against PostgreSQL 17, 18 and 19 with a local S3 service. Incremental backups, scheduling, the installer and the terminal UI are still to come. This page describes the planned first release. Watch the repository to hear when it lands.
+> **Not ready for real data yet.** Full and incremental backups and restores work from the command line and are tested against PostgreSQL 17, 18 and 19. Scheduling, deleting old backups, the installer and the terminal UI are still to come. This page describes the planned first release. Watch the repository to hear when it lands.
 
 <p align="center">
   <img src="assets/tui-preview.svg" alt="Design preview of the status screen: three PostgreSQL servers, their last backups, and storage state" width="88%">
@@ -102,6 +102,7 @@ We tried to break restores before writing the tool. These cases shaped the desig
 | A restored copy with its original Debian-style config opened the **live** data directory. | Starts the copy with a config it generates itself, never the one from the backup. |
 | `pg_restore -l` reported a cut-off dump as fine. | Never counts it as verification. |
 | A restored tablespace went back to its **original** path at startup. | Refuses servers with extra tablespaces for now, and checks before every backup. |
+| A server put back from an older backup accepted an incremental backup that didn't fit. Every check passed, and rows were missing. | Marks each backup in the server itself, and builds only on backups that are part of its history. |
 | A killed `pg_dump` in a shell pipeline still returned success. | Checks every step, and publishes a backup only when all of them succeed. |
 
 ## Your backups outlive this tool
@@ -114,7 +115,8 @@ pgstash sends no telemetry.
 
 - [x] Research, design and early tests on PostgreSQL 17, 18 and 19
 - [x] Back up to a real bucket and restore on an empty machine
-- [ ] Incremental chain, `pg_dump`, compression choices
+- [x] Incremental chain and compression choices
+- [ ] `pg_dump` backups
 - [ ] Scheduling, retention, alerts and a one-line installer
 - [ ] Terminal UI
 - [ ] **First release**
@@ -138,7 +140,8 @@ go build -o pgstash ./cmd/pgstash
 ./pgstash keygen key.txt                      # prints the public key
 cp config.example.toml config.toml            # then edit it
 ./pgstash check --config config.toml
-./pgstash backup production --config config.toml
+./pgstash backup production --config config.toml                  # full
+./pgstash backup production --config config.toml --class daily    # changes only
 ./pgstash restore production --config config.toml \
     --key key.txt --to ./restored --docker-image postgres:18
 ```

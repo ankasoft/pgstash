@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -46,6 +47,17 @@ type Info struct {
 	CanReplicate   bool     `json:"can_replicate"`
 	WALLevel       string   `json:"wal_level"`
 	UnloggedTables int      `json:"unlogged_tables"` // in the connected database only
+
+	SystemIdentifier string `json:"system_identifier"`
+	StartTime        string `json:"start_time"` // when the server was started
+	CurrentLSN       string `json:"current_lsn"`
+	Timeline         int    `json:"timeline"`
+	SummarizeWAL     bool   `json:"summarize_wal"`
+	// SummariesFrom is where the unbroken run of WAL summaries starts that
+	// reaches the newest one. Empty if there are none.
+	SummariesFrom string   `json:"summaries_from"`
+	Slots         []string `json:"slots"` // physical replication slots
+	FreeSlots     int      `json:"free_slots"`
 }
 
 const probeSQL = `select json_build_object(
@@ -57,20 +69,44 @@ const probeSQL = `select json_build_object(
  'superuser', (select rolname from pg_roles where oid = 10),
  'can_replicate', (select rolsuper or rolreplication from pg_roles where rolname = current_user),
  'wal_level', current_setting('wal_level'),
- 'unlogged_tables', (select count(*) from pg_class where relkind = 'r' and relpersistence = 'u'))`
+ 'unlogged_tables', (select count(*) from pg_class where relkind = 'r' and relpersistence = 'u'),
+ 'system_identifier', (select system_identifier::text from pg_control_system()),
+ 'timeline', (select timeline_id from pg_control_checkpoint()),
+ 'start_time', extract(epoch from pg_postmaster_start_time())::text,
+ 'current_lsn', case when pg_is_in_recovery() then '0/0' else pg_current_wal_lsn()::text end,
+ 'free_slots', current_setting('max_replication_slots')::int - (select count(*) from pg_replication_slots),
+ 'slots', (select coalesce(json_agg(slot_name), '[]') from pg_replication_slots where slot_type = 'physical'));
+select current_setting('server_version_num')::int >= 170000 as has_summaries \gset
+\if :has_summaries
+select json_build_object('summarize_wal', current_setting('summarize_wal') = 'on',
+ 'summaries_from', coalesce((select max(start_lsn) filter (where prev is distinct from start_lsn)::text
+  from (select start_lsn, lag(end_lsn) over (order by start_lsn, end_lsn) as prev from pg_available_wal_summaries()
+        where tli = (select timeline_id from pg_control_checkpoint())) s), ''));
+\endif
+`
 
 // Probe asks a running server about itself.
 func Probe(ctx context.Context, r Runner, c Conn) (*Info, error) {
-	var out bytes.Buffer
-	err := r.Run(ctx, Tool{Name: "psql", Args: append(append([]string{}, psqlArgs...), "-d", c.Database, "-c", probeSQL), Env: c.Env(), Mounts: c.Mounts(), Stdout: &out})
+	out, err := c.SQL(ctx, r, probeSQL)
 	if err != nil {
 		return nil, err
 	}
 	var i Info
-	if err := json.Unmarshal(out.Bytes(), &i); err != nil {
-		return nil, fmt.Errorf("unexpected answer from the server: %w", err)
+	d := json.NewDecoder(strings.NewReader(out)) // one or two objects
+	for {
+		if err := d.Decode(&i); err == io.EOF {
+			return &i, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("unexpected answer from the server: %w", err)
+		}
 	}
-	return &i, nil
+}
+
+// SQL runs a psql script on the server.
+func (c Conn) SQL(ctx context.Context, r Runner, script string) (string, error) {
+	var out bytes.Buffer
+	err := r.Run(ctx, Tool{Name: "psql", Args: append(slices.Clone(psqlArgs), "-d", c.Database, "-f", "-"), Env: c.Env(), Mounts: c.Mounts(), Stdin: strings.NewReader(script), Stdout: &out})
+	return out.String(), err
 }
 
 // Supported explains why a server can't be backed up, or returns nil.
@@ -86,6 +122,8 @@ func (i *Info) Supported() error {
 		return errors.New("the backup user needs the REPLICATION attribute")
 	case i.WALLevel == "minimal":
 		return errors.New("wal_level is minimal; it must be replica or logical")
+	case i.FreeSlots < 1:
+		return errors.New("all replication slots are in use; a backup needs a free one while it runs. Raise max_replication_slots")
 	}
 	return nil
 }

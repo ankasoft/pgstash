@@ -241,7 +241,7 @@ func TestKilledBackup(t *testing.T) {
 	cmd.Process.Kill()
 	cmd.Wait()
 	time.Sleep(time.Second)
-	t.Logf("after kill -9: %d client container(s) still running, %s slot(s)", len(s.clients()), s.sql("select count(*) from pg_replication_slots"))
+	t.Logf("after kill -9: %d client container(s) still running, %s slot(s)", len(s.clients()), s.sql("select count(*) from pg_replication_slots"+notMarker))
 
 	s.config = good
 	s.writeConfig(s3Addr, "")
@@ -274,6 +274,18 @@ func TestUnsupportedServers(t *testing.T) {
 	os.WriteFile(s.config, []byte(strings.Replace(string(b), "min_free_gb = 0.5", "min_free_gb = 9000000", 1)), 0o600)
 	refused("configured minimum")
 	s.writeConfig(s3Addr, "")
+
+	// The marker must leave a slot for the next backup.
+	s.sql("select pg_create_physical_replication_slot('s' || g) from generate_series(1, 9) g")
+	s.backup()
+	if n := s.sql("select count(*) from pg_replication_slots"); n != "9" {
+		t.Errorf("%s slots in use, want 9 of 10", n)
+	}
+	s.sql("select pg_create_physical_replication_slot('s10')")
+	if _, err := s.try("backup", s.name, "--config", s.config); err == nil || !strings.Contains(err.Error(), "replication slots are in use") {
+		t.Errorf("without a free slot: %v", err)
+	}
+	s.sql("select pg_drop_replication_slot(slot_name) from pg_replication_slots")
 
 	s.sql("alter role backup noreplication")
 	refused("REPLICATION")
@@ -327,7 +339,7 @@ func TestNativeBackup(t *testing.T) {
 		return s.sql("select count(*) from pg_stat_progress_basebackup where phase like 'streaming%'") == "1"
 	}
 	idle := func() bool {
-		return s.sql("select (select count(*) from pg_stat_replication) + (select count(*) from pg_replication_slots)") == "0"
+		return s.sql("select (select count(*) from pg_stat_replication) + (select count(*) from pg_replication_slots"+notMarker+")") == "0"
 	}
 	for _, kill := range []string{
 		"pkill -TERM -x pgstash",
@@ -351,10 +363,11 @@ func TestNativeBackup(t *testing.T) {
 		}
 	}
 
-	// If even the guard is killed, the next backup cleans up.
+	// If even the guard is killed, the next backup cleans up. The guard goes first,
+	// or it would notice the end of pgstash and still do its job.
 	go run("backup " + s.name)
 	eventually(t, "the backup to start", streaming)
-	mustDocker(t, "exec", s.container, "sh", "-c", "pkill -KILL 'pgstash|pg-guard'")
+	mustDocker(t, "exec", s.container, "sh", "-c", "pkill -KILL pg-guard; pkill -KILL pgstash")
 	time.Sleep(time.Second)
 	if idle() {
 		t.Error("expected leftovers; this test no longer tests the cleanup")

@@ -33,9 +33,54 @@ objects in order gives one ordinary `age` file.
 
 | File | Content |
 |---|---|
-| `base.tar.zst` | Data directory from `pg_basebackup`, tar, zstd |
-| `pg_wal.tar.zst` | WAL needed to make the backup consistent, tar, zstd |
-| `backup_manifest.zst` | PostgreSQL's own backup manifest, zstd |
+| `base.tar.zst` | Data directory from `pg_basebackup` |
+| `pg_wal.tar.zst` | WAL needed to make the backup consistent |
+| `backup_manifest.zst` | PostgreSQL's own backup manifest |
+
+The extension of an archive names its compression: `.zst`, `.lz4`, `.gz`, or
+nothing after `.tar`. Only the data follows the `compression` setting. WAL and
+the manifest use zstd, except that `gzip` applies to WAL as well.
+
+## Chains
+
+| Class | Contains what changed since |
+|---|---|
+| `full` | a complete backup |
+| `daily` | the newest `full` |
+| `hourly4` | the newest `daily` or `full` |
+| `frequent` | the newest backup of any class |
+
+`ancestors` in `manifest.json` lists every other backup that is needed to restore
+this one, the full backup first and the direct parent last. A chain has at most
+32 backups. If one of them is missing, `list` reports the others that need it as
+unusable.
+
+### Which backup can be a parent
+
+`pg_basebackup --incremental` needs PostgreSQL's manifest of the parent. The
+server can't read it back from storage, so pgstash keeps a copy in the spool
+directory. `postgres.manifest_sha256` ties that copy to the published backup.
+
+A server that was put back from an older backup or disk snapshot keeps its system
+identifier and its timeline. PostgreSQL then accepts an incremental backup on top
+of one from the abandoned history. Every check passes, and the restored data is
+wrong. We measured this on PostgreSQL 17, 18 and 19.
+
+pgstash therefore leaves a marker in the server after each backup: a physical
+replication slot named `pgstash_<server>_<backups>`. It reserves no WAL. Only
+backups named in it can become parents. `pg_basebackup` never copies slots, so a
+restored server has no marker and needs a full backup first. A disk snapshot
+brings back the marker of its time.
+
+This relies on the slot being rolled back together with the data. If you replace
+the files of a data directory yourself, don't keep the old `pg_replslot`.
+
+To remove pgstash from a server, drop the slot:
+
+```sql
+select pg_drop_replication_slot(slot_name) from pg_replication_slots
+ where slot_name like 'pgstash\_%' and not active;
+```
 
 ## `manifest.json`
 
@@ -70,7 +115,7 @@ are recommended: one for normal use and a recovery key stored somewhere else.
 ## Restoring without pgstash
 
 You need `age`, `zstd`, `tar` and the PostgreSQL programs of the same major
-version. Download the objects of one full backup, then:
+version. Download the objects of one backup into an empty directory, then:
 
 ```sh
 mkdir -m 700 data
@@ -80,6 +125,17 @@ cat backup_manifest.zst.age.* | age -d -i key.txt | zstd -d > data/backup_manife
 pg_verifybackup data
 ```
 
-Before you start PostgreSQL, read `data/postgresql.conf` and
-`data/postgresql.auto.conf`. They come from the original server and may point to
+That is all for a full backup. For an incremental one, do the same for each of its
+`ancestors`, every one in its own directory. Then combine them, oldest first:
+
+```sh
+pg_combinebackup 1/data 2/data -o combined
+pg_verifybackup combined
+```
+
+Don't skip `pg_verifybackup` on the parts. `pg_combinebackup` doesn't notice
+damaged blocks.
+
+Before you start PostgreSQL, read `postgresql.conf` and
+`postgresql.auto.conf` in the data directory. They come from the original server and may point to
 its data directory, archive command or primary.

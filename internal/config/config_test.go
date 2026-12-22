@@ -48,6 +48,11 @@ func TestLoad(t *testing.T) {
 			t.Errorf("%s was accepted", name)
 		}
 	}
+	for _, v := range []string{"zstd:19", "gzip:6", "lz4", "lz4:12", "none"} {
+		if _, err := load(t, strings.Replace(valid, `name = "prod"`, "name = \"prod\"\ncompression = \""+v+"\"", 1)); err != nil {
+			t.Error(err)
+		}
+	}
 	if _, err := load(t, valid+"[[server]]\nname = \"prod\"\n"); err == nil {
 		t.Error("a duplicate server was accepted")
 	}

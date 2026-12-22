@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,10 +23,13 @@ type fixture struct {
 	m    *Manifest
 	ids  []*age.X25519Identity
 	data map[string][]byte
+
+	deleted int
 }
 
 func newManifest() *Manifest {
-	return &Manifest{ID: NewID(time.Now()), Server: "prod", Class: ClassFull, Encryption: Encryption{Scheme: "age"}}
+	return &Manifest{ID: NewID(time.Now()), Server: "prod", Class: ClassFull, Encryption: Encryption{Scheme: "age"},
+		Postgres: Postgres{VersionNum: 180001, SystemIdentifier: "1", Timeline: 1, StartLSN: "0/2000028", EndLSN: "0/2000120"}}
 }
 
 // newFixture publishes a backup whose first file spans several objects.
@@ -244,5 +248,99 @@ func TestBadManifests(t *testing.T) {
 			}
 			t.Log(bad[0].Err)
 		})
+	}
+}
+
+// child publishes an incremental backup on top of parent.
+func (f *fixture) child(t *testing.T, parent *Manifest, class, lsn string, change func(*Manifest)) *Manifest {
+	t.Helper()
+	m := newManifest()
+	m.Class, m.Ancestors = class, append(slices.Clone(parent.Ancestors), parent.Ref())
+	m.Postgres.StartLSN, m.Postgres.EndLSN = lsn, lsn
+	if change != nil {
+		change(m)
+	}
+	w := f.repo.NewWriter(m, []age.Recipient{f.ids[0].Recipient()})
+	if err := w.AddFile(t.Context(), "base.tar.zst", strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Publish(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestChains(t *testing.T) {
+	f := newFixture(t)
+	d := f.child(t, f.m, ClassDaily, "0/3000028", nil)
+	h := f.child(t, d, ClassHourly4, "0/4000028", nil)
+	q := f.child(t, h, ClassFrequent, "0/5000028", nil)
+	other := f.child(t, f.m, ClassDaily, "0/6000028", nil)
+	f.child(t, d, ClassFrequent, "0/2500028", nil) // starts before its parent
+	f.child(t, d, ClassFrequent, "0/7000028", func(m *Manifest) { m.Postgres.Timeline = 2 })
+	f.child(t, d, ClassFrequent, "0/7000028", func(m *Manifest) { m.Postgres.SystemIdentifier = "2" })
+	f.child(t, d, ClassFrequent, "0/7000028", func(m *Manifest) { m.Ancestors = m.Ancestors[:1]; m.Ancestors[0].ID = NewID(time.Now()) })
+
+	ids := func(want ...*Manifest) []*Manifest {
+		t.Helper()
+		ms, bad, err := f.repo.List(t.Context(), "prod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, m := range ms {
+			got[m.ID] = true
+		}
+		for _, w := range want {
+			if !got[w.ID] {
+				t.Errorf("%s %s is not listed", w.Class, w.ID)
+			}
+		}
+		if len(ms) != len(want) || len(ms)+len(bad) != 9-f.deleted {
+			t.Errorf("got %d usable and %d bad backups, want %d usable", len(ms), len(bad), len(want))
+		}
+		return ms
+	}
+	ms := ids(f.m, d, h, q, other)
+	chain, err := Chain(ms, q)
+	if err != nil || len(chain) != 4 || chain[0].ID != f.m.ID || chain[1].ID != d.ID || chain[2].ID != h.ID || chain[3].ID != q.ID {
+		t.Errorf("got %v, %v", chain, err)
+	}
+	// Without the daily backup, everything that builds on it is useless.
+	if err := f.mem.Delete(t.Context(), f.repo.dir(d.Class, d.Server, d.ID)+ManifestName); err != nil {
+		t.Fatal(err)
+	}
+	f.deleted++
+	ids(f.m, other)
+}
+
+func TestInvalidChainsAreRejected(t *testing.T) {
+	a := []Ref{{ClassFull, NewID(time.Now())}, {ClassDaily, NewID(time.Now())}}
+	long := slices.Clone(a)
+	for len(long) < MaxChain {
+		long = append(long, Ref{ClassFrequent, NewID(time.Now())})
+	}
+	for name, c := range map[string]struct {
+		class string
+		a     []Ref
+	}{
+		"incremental without parent": {ClassDaily, nil},
+		"full with parent":           {ClassFull, a},
+		"does not start with full":   {ClassFrequent, a[1:]},
+		"two full backups":           {ClassFrequent, []Ref{a[0], {ClassFull, NewID(time.Now())}}},
+		"same backup twice":          {ClassFrequent, []Ref{a[0], a[1], a[1]}},
+		"unsafe ID":                  {ClassFrequent, []Ref{{ClassFull, "../x"}}},
+		"too long":                   {ClassFrequent, long},
+	} {
+		m := newManifest()
+		m.Class, m.Ancestors = c.class, c.a
+		if err := m.validateChain(); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	m := newManifest()
+	m.Class, m.Ancestors = ClassFrequent, long[:MaxChain-1]
+	if err := m.validateChain(); err != nil {
+		t.Error(err)
 	}
 }

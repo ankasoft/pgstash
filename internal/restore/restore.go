@@ -3,12 +3,15 @@ package restore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -57,12 +60,12 @@ type Report struct {
 	Warnings             []string
 }
 
-// Run restores a full backup. The target directory appears only after every
-// check has passed.
-func Run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+// Run restores the last backup of a chain, which starts with a full backup. The
+// target directory appears only after every check has passed.
+func Run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
 	watched, cancel := fsutil.WatchFree(ctx, existingParent(o.Target), o.MinFree)
 	defer cancel()
-	res, err := run(watched, r, m, o, log)
+	res, err := run(watched, r, chain, o, log)
 	if cause := context.Cause(watched); err != nil && ctx.Err() == nil && cause != nil {
 		return nil, fmt.Errorf("restore stopped: %w", cause)
 	}
@@ -76,7 +79,8 @@ func existingParent(p string) string {
 	return filepath.Dir(p)
 }
 
-func run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+	m := chain[len(chain)-1]
 	target, err := filepath.Abs(o.Target)
 	if err != nil {
 		return nil, err
@@ -91,11 +95,13 @@ func run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *sl
 	target = filepath.Join(parent, filepath.Base(target))
 	work := target + ".pgstash-partial"
 
-	if err := checkSpace(parent, m, o.MinFree); err != nil {
+	if err := checkSpace(parent, chain, o.MinFree); err != nil {
 		return nil, err
 	}
-	if err := r.CheckObjects(ctx, m); err != nil {
-		return nil, fmt.Errorf("backup %s is incomplete: %w", m.ID, err)
+	for _, m := range chain {
+		if err := r.CheckObjects(ctx, m); err != nil {
+			return nil, fmt.Errorf("backup %s is incomplete: %w", m.ID, err)
+		}
 	}
 	owner, err := o.Runner.DefaultOwner(ctx)
 	if err != nil {
@@ -106,56 +112,106 @@ func run(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, log *sl
 		return nil, err
 	}
 	defer unlock()
-	done := false
-	defer func() {
-		if !done {
-			os.RemoveAll(work)
-		}
-	}()
+	defer os.RemoveAll(work) // the finished directory is moved out of it
 
-	log.Info("downloading", "id", m.ID, "size", fsutil.Size(m.StoredBytes()))
-	if err := download(ctx, r, m, o.Identities, work, owner); err != nil {
-		return nil, err
-	}
-
-	log.Info("verifying every file")
-	if err := o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: []string{"--quiet", work}, Mounts: []pg.Mount{{Path: work, ReadOnly: true}}, As: &owner}); err != nil {
+	data := filepath.Join(work, "data")
+	if err := fetchChain(ctx, r, chain, o, work, data, owner, log); err != nil {
 		return nil, err
 	}
 	if o.NoStart {
 		unix.Sync()
-		if err := os.Rename(work, target); err != nil {
+		if err := os.Rename(data, target); err != nil {
 			return nil, err
 		}
-		done = true
 		return &Result{Dir: target}, nil
 	}
 
-	saved, err := setAside(work)
+	saved, err := setAside(data)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeConfig(work, work, owner); err != nil {
+	if err := writeConfig(data, data, owner); err != nil {
 		return nil, err
 	}
 	log.Info("starting the restored server without network and reading all tables")
-	rep, err := tryOut(ctx, o.Runner, work, m, owner)
+	rep, err := tryOut(ctx, o.Runner, data, m, owner)
 	if err != nil {
 		return nil, fmt.Errorf("every file of the backup is intact, but the restored server failed the test. If it needs an extension at startup, restore with --no-start and start it yourself: %w", err)
 	}
 	// The generated files name the directory, which is about to change.
-	if err := writeConfig(work, target, owner); err != nil {
+	if err := writeConfig(data, target, owner); err != nil {
 		return nil, err
 	}
 	unix.Sync()
-	if err := os.Rename(work, target); err != nil {
+	if err := os.Rename(data, target); err != nil {
 		return nil, err
 	}
-	done = true
 	return &Result{
 		Dir: target, Files: saved, Report: rep,
 		StartCmd: fmt.Sprintf("postgres -D '%s' -c config_file='%s'", target, filepath.Join(target, confFile)),
 	}, nil
+}
+
+// fetchChain downloads every backup of the chain and combines them in data.
+//
+// Each part is verified on its own before that. pg_combinebackup copies damaged
+// blocks without noticing and writes a new, matching manifest for the result.
+func fetchChain(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, work, data string, owner pg.Owner, log *slog.Logger) error {
+	verify := func(dir string, extra ...string) error {
+		return o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: append(extra, "--quiet", dir), Mounts: []pg.Mount{{Path: dir, ReadOnly: true}}, As: &owner})
+	}
+	// The programs run as this account and must be able to enter and write here.
+	if os.Geteuid() != owner.UID {
+		if err := os.Lchown(work, owner.UID, owner.GID); err != nil {
+			return err
+		}
+	}
+	var parts []string
+	for i, m := range chain {
+		last := i == len(chain)-1
+		dir := data
+		if len(chain) > 1 {
+			dir = filepath.Join(work, fmt.Sprintf("part%02d", i+1))
+		}
+		log.Info("downloading", "id", m.ID, "class", m.Class, "part", fmt.Sprintf("%d of %d", i+1, len(chain)), "size", fsutil.Size(m.StoredBytes()))
+		if err := download(ctx, r, m, o.Identities, dir, owner, last); err != nil {
+			return fmt.Errorf("backup %s: %w", m.ID, err)
+		}
+		log.Info("verifying every file", "id", m.ID)
+		var extra []string
+		if !last {
+			extra = []string{"--no-parse-wal"} // the final part has all WAL we need
+		}
+		if err := verify(dir, extra...); err != nil {
+			return fmt.Errorf("backup %s: %w", m.ID, err)
+		}
+		parts = append(parts, dir)
+	}
+	if len(parts) == 1 {
+		return nil
+	}
+	log.Info("combining", "parts", len(parts))
+	if err := o.Runner.Run(ctx, pg.Tool{Name: "pg_combinebackup", Args: append([]string{"--no-sync", "--output", data}, parts...), Mounts: []pg.Mount{{Path: work}}, As: &owner}); err != nil {
+		return err
+	}
+	if os.Geteuid() != owner.UID {
+		err := filepath.WalkDir(data, func(p string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			return os.Lchown(p, owner.UID, owner.GID)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, p := range parts {
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	log.Info("verifying the combined files")
+	return verify(data)
 }
 
 func checkTarget(target string) error {
@@ -172,35 +228,35 @@ func checkTarget(target string) error {
 	return nil
 }
 
-// checkSpace estimates the need from the size of the data directory. WAL is
-// covered by the distance between the backup's start and end.
-func checkSpace(dir string, m *repo.Manifest, minFree int64) error {
+// checkSpace estimates the need from the size of the unpacked files. WAL is
+// covered by the distance between the backup's start and end. All parts of a
+// chain and the combined result, which is no larger than their sum, exist at
+// the same time.
+func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
+	m := chain[len(chain)-1]
 	free, err := fsutil.Free(dir)
 	if err != nil {
 		return err
 	}
-	start, err1 := parseLSN(m.Postgres.StartLSN)
-	end, err2 := parseLSN(m.Postgres.EndLSN)
+	start, err1 := repo.ParseLSN(m.Postgres.StartLSN)
+	end, err2 := repo.ParseLSN(m.Postgres.EndLSN)
 	if err := errors.Join(err1, err2); err != nil {
 		return err
 	}
 	const segments = 3 * 16 << 20 // partly used WAL files
-	need := m.Postgres.RestoredBytes + int64(end-start) + segments
+	var need int64
+	for _, m := range chain {
+		need += m.Postgres.RestoredBytes
+	}
+	if len(chain) > 1 {
+		need = 2*need + int64(end-start) + segments
+	}
+	need += int64(end-start) + segments
 	need += need / 20
 	if free-need < minFree {
 		return fmt.Errorf("restoring needs about %s plus a reserve of %s, but only %s is free in %s", fsutil.Size(need), fsutil.Size(minFree), fsutil.Size(free), dir)
 	}
 	return nil
-}
-
-func parseLSN(s string) (uint64, error) {
-	hi, lo, ok := strings.Cut(s, "/")
-	h, err1 := strconv.ParseUint(hi, 16, 32)
-	l, err2 := strconv.ParseUint(lo, 16, 32)
-	if !ok || err1 != nil || err2 != nil {
-		return 0, fmt.Errorf("invalid WAL position %q in the manifest", s)
-	}
-	return h<<32 | l, nil
 }
 
 // prepare creates and locks the working directory. Leftovers of a killed
@@ -238,12 +294,15 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 	return func() { d.Close() }, nil
 }
 
-func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Identity, work string, owner pg.Owner) error {
+func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Identity, dir string, owner pg.Owner, wal bool) error {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
 	var chown *pg.Owner
 	if owner.UID != os.Geteuid() {
 		chown = &owner
 	}
-	x, err := newExtractor(work, chown)
+	x, err := newExtractor(dir, chown)
 	if err != nil {
 		return err
 	}
@@ -251,15 +310,37 @@ func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Ide
 	if err := x.own("."); err != nil {
 		return err
 	}
-	steps := []struct {
+	// find returns the full name of an archive, which depends on its compression.
+	find := func(name string) string {
+		for _, f := range m.Files {
+			if f.Name == name || strings.HasPrefix(f.Name, name+".") {
+				return f.Name
+			}
+		}
+		return name
+	}
+	base, walFile := find(backup.FileBase), find(backup.FileWAL)
+	type step struct {
 		file string
 		fn   func(io.Reader) error
-	}{
+	}
+	steps := []step{
 		{backup.FileManifest, func(r io.Reader) error { // smallest first: a wrong key fails at once
-			return unzstd(r, func(r io.Reader) error { return x.file("backup_manifest", 0o600, r) })
+			return unpack(r, ".zst", func(r io.Reader) error {
+				h := sha256.New()
+				if err := x.file("backup_manifest", 0o600, io.TeeReader(r, h)); err != nil {
+					return err
+				}
+				if got := hex.EncodeToString(h.Sum(nil)); got != m.Postgres.ManifestSHA256 {
+					return errors.New("it is not the one that belongs to this backup")
+				}
+				return nil
+			})
 		}},
-		{backup.FileBase, x.untar(".")},
-		{backup.FileWAL, x.untar("pg_wal")},
+		{base, x.untar(".", path.Ext(base))},
+	}
+	if wal {
+		steps = append(steps, step{walFile, x.untar("pg_wal", path.Ext(walFile))})
 	}
 	for _, s := range steps {
 		if err := r.ReadFile(ctx, m, s.file, ids, s.fn); err != nil {

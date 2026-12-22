@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,35 +22,41 @@ func TestDocumentedManualRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, steps, ok := strings.Cut(string(doc), "## Restoring without pgstash")
-	if ok {
-		_, steps, ok = strings.Cut(steps, "```sh\n")
+	_, section, _ := strings.Cut(string(doc), "## Restoring without pgstash")
+	var steps []string
+	for _, b := range strings.Split(section, "```sh\n")[1:] {
+		code, _, _ := strings.Cut(b, "```")
+		steps = append(steps, code)
 	}
-	steps, _, ok2 := strings.Cut(steps, "```")
-	if !ok || !ok2 || !strings.Contains(steps, "pg_verifybackup") {
+	if len(steps) != 2 || !strings.Contains(steps[0], "pg_verifybackup") || !strings.Contains(steps[1], "pg_combinebackup") {
 		t.Fatal("can't find the steps in docs/format.md")
 	}
 
 	s := newServer(t, "postgres:18", 2)
-	id := s.backup()
 	files := filepath.Join(s.dir, "files")
 	os.Mkdir(files, 0o755)
 	st, ctx := testStore(), context.Background()
-	objs, err := st.List(ctx, "it/full/"+s.name+"/"+id+"/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, o := range objs {
-		rc, err := st.Open(ctx, o.Key, 0)
-		if err != nil {
-			t.Fatal(err)
+	for i, class := range []string{"full", "daily"} {
+		dir := filepath.Join(files, strconv.Itoa(i+1))
+		os.Mkdir(dir, 0o755)
+		key, _ := os.ReadFile(s.keys[1])
+		os.WriteFile(filepath.Join(dir, "key.txt"), key, 0o644)
+		objs, err := st.List(ctx, "it/"+class+"/"+s.name+"/"+s.backupClass(class)+"/")
+		if err != nil || len(objs) == 0 {
+			t.Fatal(len(objs), err)
 		}
-		b, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			t.Fatal(err)
+		for _, o := range objs {
+			rc, err := st.Open(ctx, o.Key, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(dir, path.Base(o.Key)), b, 0o644)
 		}
-		os.WriteFile(filepath.Join(files, path.Base(o.Key)), b, 0o644)
 	}
 
 	// The real age program, built for the container.
@@ -73,11 +80,10 @@ func TestDocumentedManualRestore(t *testing.T) {
 	mustDocker(t, "exec", "--user", "0", m.name, "rm", "/usr/local/bin/pgstash")
 	mustDocker(t, "cp", bins[0], m.name+":/usr/local/bin/age")
 	mustDocker(t, "cp", files, m.name+":/restore/files")
-	mustDocker(t, "cp", s.keys[1], m.name+":/restore/files/key.txt")
 	mustDocker(t, "exec", "--user", "0", m.name, "chown", "-R", "postgres", "/restore")
-	if out, err := m.sh("set -eo pipefail; cd /restore/files\n" + steps); err != nil {
+	if out, err := m.sh("set -eo pipefail; cd /restore/files\n(cd 1\n" + steps[0] + ")\n(cd 2\n" + steps[0] + ")\n" + steps[1]); err != nil {
 		t.Fatal(err)
-	} else if !strings.Contains(out, "successfully verified") {
+	} else if strings.Count(out, "successfully verified") != 3 {
 		t.Fatalf("unexpected output: %s", out)
 	}
 }

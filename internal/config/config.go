@@ -68,7 +68,7 @@ type Server struct {
 
 var (
 	rateRE = regexp.MustCompile(`^\d+[kM]?$`)
-	zstdRE = regexp.MustCompile(`^zstd:([1-9]|1\d)$`)
+	compRE = regexp.MustCompile(`^(zstd:([1-9]|1\d)|gzip:[1-9]|lz4(:([1-9]|1[0-2]))?|none)$`)
 	memRE  = regexp.MustCompile(`^\d+[mg]$`)
 )
 
@@ -150,8 +150,8 @@ func (s *Server) check() error {
 		return errors.New("password_file must be an absolute path")
 	case s.Checkpoint != "spread" && s.Checkpoint != "fast":
 		return errors.New(`checkpoint must be "spread" or "fast"`)
-	case !zstdRE.MatchString(s.Compression):
-		return errors.New(`compression must be "zstd:1" to "zstd:19"`)
+	case !compRE.MatchString(s.Compression):
+		return errors.New(`compression must be "zstd:1" to "zstd:19", "lz4", "lz4:1" to "lz4:12", "gzip:1" to "gzip:9", or "none"`)
 	case s.MaxRate != "" && !rateRE.MatchString(s.MaxRate):
 		return errors.New(`max_rate must look like "100M"`)
 	case !memRE.MatchString(s.Memory):

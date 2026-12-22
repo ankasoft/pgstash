@@ -26,6 +26,14 @@ public_keys = [
 #
 #   create role pgstash login replication password '...';
 #   host  replication  pgstash  127.0.0.1/32  scram-sha-256
+#
+# Incremental backups also need this. It takes effect without a restart:
+#
+#   alter system set summarize_wal = on;
+#   select pg_reload_conf();
+#
+# pgstash keeps one replication slot on the server as a marker. It holds no WAL.
+# Leave two more slots (max_replication_slots) free for running backups.
 [[server]]
 name = "production"
 docker_container = "postgres" # leave out for a native install
@@ -41,5 +49,5 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # memory = "512m"             # Docker only
 # max_rate = "100M"           # read at most this much per second
 # checkpoint = "spread"       # "fast" starts sooner but writes more at once
-# compression = "zstd:1"
+# compression = "zstd:1"      # up to zstd:19, lz4, gzip:1 to gzip:9, or none
 # min_free_gb = 5             # stop rather than fill the disk

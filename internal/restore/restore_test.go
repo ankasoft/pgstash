@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
@@ -43,7 +45,7 @@ func TestUntar(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer x.close()
-	err = x.untar("sub")(archive(t,
+	err = x.untar("sub", ".zst")(archive(t,
 		tar.Header{Name: "base/", Typeflag: tar.TypeDir, Mode: 0o700},
 		tar.Header{Name: "./base/1", Typeflag: tar.TypeReg, Mode: 0o4777},
 		tar.Header{Name: "deep/er/2", Typeflag: tar.TypeReg, Mode: 0o600}))
@@ -81,7 +83,7 @@ func TestUntarRefusesUnsafeArchives(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer x.close()
-			if err := x.untar(".")(archive(t, hs...)); err == nil {
+			if err := x.untar(".", ".zst")(archive(t, hs...)); err == nil {
 				t.Error("accepted")
 			} else {
 				t.Log(err)
@@ -113,15 +115,43 @@ func TestSettingsFromTheBackupAreNotUsed(t *testing.T) {
 
 func TestCheckSpace(t *testing.T) {
 	m := &repo.Manifest{Postgres: repo.Postgres{StartLSN: "0/1000028", EndLSN: "1/0", RestoredBytes: 1 << 20}}
-	if err := checkSpace(t.TempDir(), m, 0); err != nil {
+	if err := checkSpace(t.TempDir(), []*repo.Manifest{m}, 0); err != nil {
 		t.Error(err)
 	}
 	m.Postgres.RestoredBytes = 1 << 55
-	if err := checkSpace(t.TempDir(), m, 0); err == nil {
+	if err := checkSpace(t.TempDir(), []*repo.Manifest{m}, 0); err == nil {
 		t.Error("a backup larger than the disk was accepted")
 	}
 	m.Postgres.EndLSN = "nonsense"
-	if err := checkSpace(t.TempDir(), m, 0); err == nil {
+	if err := checkSpace(t.TempDir(), []*repo.Manifest{m}, 0); err == nil {
 		t.Error("an invalid position was accepted")
+	}
+}
+
+func TestUnpack(t *testing.T) {
+	want := strings.Repeat("some data ", 100_000)
+	for ext, wrap := range map[string]func(io.Writer) io.WriteCloser{
+		".gz":  func(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) },
+		".lz4": func(w io.Writer) io.WriteCloser { return lz4.NewWriter(w) },
+		".zst": func(w io.Writer) io.WriteCloser { z, _ := zstd.NewWriter(w); return z },
+	} {
+		var b bytes.Buffer
+		w := wrap(&b)
+		io.WriteString(w, want)
+		w.Close()
+		read := func(r io.Reader) (got string, err error) {
+			err = unpack(r, ext, func(r io.Reader) error { b, err := io.ReadAll(r); got = string(b); return err })
+			return got, err
+		}
+		whole := b.Bytes()
+		if got, err := read(bytes.NewReader(whole)); err != nil || got != want {
+			t.Errorf("%s: got %d bytes, %v", ext, len(got), err)
+		}
+		if _, err := read(bytes.NewReader(whole[:len(whole)/2])); err == nil {
+			t.Errorf("%s: half an archive was accepted", ext)
+		}
+	}
+	if err := unpack(strings.NewReader(""), ".xz", nil); err == nil {
+		t.Error("an unknown format was accepted")
 	}
 }

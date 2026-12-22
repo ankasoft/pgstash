@@ -165,7 +165,7 @@ func newServer(t *testing.T, image string, scale int) *server {
 	name := strings.ToLower(strings.NewReplacer("/", "-", ".", "-", ":", "-").Replace(t.Name()))
 	s := &server{t: t, name: name, container: runID + "-" + name, image: image, dir: t.TempDir()}
 	mustDocker(t, "run", "-d", "--init", "--name", s.container, "--network", runID, "--memory", "500m", "-e", "POSTGRES_PASSWORD="+password,
-		"-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256", "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256", image, "-c", "shared_buffers=64MB", "-c", "max_wal_size=2GB")
+		"-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256", "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256", image, "-c", "shared_buffers=64MB", "-c", "max_wal_size=2GB", "-c", "summarize_wal=on")
 	t.Cleanup(func() { docker("rm", "-f", "-v", s.container) })
 	eventually(t, "PostgreSQL", func() bool {
 		_, err := docker("exec", s.container, "sh", "-c", "PGPASSWORD="+password+" psql -h 127.0.0.1 -U postgres -c 'select 1'")
@@ -245,19 +245,30 @@ func (s *server) pgstash(args ...string) string {
 
 func (s *server) backup() string {
 	s.t.Helper()
-	return s.pgstash("backup", s.name, "--config", s.config)
+	return s.backupClass("full")
 }
+
+func (s *server) backupClass(class string) string {
+	s.t.Helper()
+	return s.pgstash("backup", s.name, "--config", s.config, "--class", class)
+}
+
+// notMarker leaves out the slot pgstash keeps as a marker. It holds no WAL.
+const notMarker = " where slot_name not like 'pgstash%'"
 
 // expectClean checks that no trace of a backup is left on the server.
 func (s *server) expectClean() {
 	s.t.Helper()
-	eventually(s.t, "replication slots to disappear", func() bool { return s.sql("select count(*) from pg_replication_slots") == "0" })
+	eventually(s.t, "replication slots to disappear", func() bool { return s.sql("select count(*) from pg_replication_slots"+notMarker) == "0" })
+	if n := s.sql("select count(*) from pg_replication_slots where restart_lsn is not null"); n != "0" {
+		s.t.Errorf("%s slot(s) keep WAL", n)
+	}
 	if ids := s.clients(); len(ids) > 0 {
 		s.t.Errorf("%d client container(s) left", len(ids))
 	}
 	es, _ := os.ReadDir(filepath.Join(s.dir, "spool", s.name))
 	for _, e := range es {
-		if e.Name() != "lock" {
+		if e.Name() != "lock" && e.Name() != "parents" {
 			s.t.Errorf("left in the spool directory: %s", e.Name())
 		}
 	}

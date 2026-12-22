@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"filippo.io/age"
@@ -206,43 +208,128 @@ type BadBackup struct {
 	Err error
 }
 
-// List returns the published backups of a server, oldest first. Unreadable
-// manifests are reported separately so that one bad object can't hide the rest.
+// List returns the published backups of a server that can be restored, oldest
+// first. Backups with an unreadable manifest or an incomplete chain are reported
+// separately so that one bad object can't hide the rest.
 func (r *Repo) List(ctx context.Context, server string) ([]*Manifest, []BadBackup, error) {
 	if !ValidServerName(server) {
 		return nil, nil, fmt.Errorf("invalid server name %q", server)
 	}
-	prefix := r.Prefix + ClassFull + "/" + server + "/"
-	objs, err := r.Store.List(ctx, prefix)
-	if err != nil {
-		return nil, nil, fmt.Errorf("list backups: %w", err)
+	var keys []string
+	for _, class := range Classes {
+		objs, err := r.Store.List(ctx, r.Prefix+class+"/"+server+"/")
+		if err != nil {
+			return nil, nil, fmt.Errorf("list backups: %w", err)
+		}
+		for _, o := range objs {
+			if strings.HasSuffix(o.Key, "/"+ManifestName) {
+				keys = append(keys, o.Key)
+			}
+		}
+	}
+	ms, errs := make([]*Manifest, len(keys)), make([]error, len(keys))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
+	for i, key := range keys {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			ms[i], errs[i] = r.load(ctx, key)
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	var out []*Manifest
 	var bad []BadBackup
-	for _, o := range objs {
-		if !strings.HasSuffix(o.Key, "/"+ManifestName) {
+	byID := map[string]*Manifest{}
+	for i, m := range ms {
+		if errs[i] == nil && byID[m.ID] != nil {
+			errs[i] = errors.New("another backup has the same ID")
+		}
+		if errs[i] != nil {
+			bad = append(bad, BadBackup{keys[i], errs[i]})
 			continue
 		}
-		b, err := r.readSmall(ctx, o.Key)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, nil, ctx.Err()
-			}
-			bad = append(bad, BadBackup{o.Key, err})
-			continue
-		}
-		m, err := ParseManifest(b)
-		if err == nil && r.dir(m.Class, m.Server, m.ID)+ManifestName != o.Key {
-			err = errors.New("manifest does not belong to this location")
-		}
-		if err != nil {
-			bad = append(bad, BadBackup{o.Key, err})
-			continue
-		}
+		byID[m.ID] = m
 		out = append(out, m)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, bad, nil
+	usable := out[:0:0]
+	for _, m := range out {
+		if err := checkChain(byID, m); err != nil {
+			bad = append(bad, BadBackup{r.dir(m.Class, m.Server, m.ID) + ManifestName, err})
+			continue
+		}
+		usable = append(usable, m)
+	}
+	sort.Slice(usable, func(i, j int) bool { return usable[i].ID < usable[j].ID })
+	return usable, bad, nil
+}
+
+func (r *Repo) load(ctx context.Context, key string) (*Manifest, error) {
+	b, err := r.readSmall(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	m, err := ParseManifest(b)
+	if err == nil && r.dir(m.Class, m.Server, m.ID)+ManifestName != key {
+		err = errors.New("manifest does not belong to this location")
+	}
+	return m, err
+}
+
+// checkChain makes sure that every backup m depends on is there and fits.
+func checkChain(byID map[string]*Manifest, m *Manifest) error {
+	for i, ref := range m.Ancestors {
+		a := byID[ref.ID]
+		if a == nil || a.Class != ref.Class {
+			return fmt.Errorf("it needs the %s backup %s, which is missing or damaged", ref.Class, ref.ID)
+		}
+		next := m
+		if i+1 < len(m.Ancestors) {
+			if next = byID[m.Ancestors[i+1].ID]; next == nil {
+				continue // reported in the next round
+			}
+		}
+		if err := Follows(a, next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Follows checks that child can be an incremental backup on top of parent.
+func Follows(parent, child *Manifest) error {
+	p, c := parent.Postgres, child.Postgres
+	ps, err1 := ParseLSN(p.StartLSN)
+	cs, err2 := ParseLSN(c.StartLSN)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	if !slices.Equal(child.Ancestors, append(slices.Clone(parent.Ancestors), parent.Ref())) ||
+		parent.Server != child.Server || p.SystemIdentifier != c.SystemIdentifier || p.Timeline != c.Timeline ||
+		p.Major() != c.Major() || p.DataChecksums != c.DataChecksums || cs < ps {
+		return fmt.Errorf("backup %s does not follow %s", child.ID, parent.ID)
+	}
+	return nil
+}
+
+// Chain returns the backups needed to restore m, full backup first and m last.
+func Chain(ms []*Manifest, m *Manifest) ([]*Manifest, error) {
+	byID := map[string]*Manifest{}
+	for _, x := range ms {
+		byID[x.ID] = x
+	}
+	if err := checkChain(byID, m); err != nil {
+		return nil, err
+	}
+	var out []*Manifest
+	for _, a := range m.Ancestors {
+		out = append(out, byID[a.ID])
+	}
+	return append(out, m), nil
 }
 
 // CheckObjects verifies that every object of a backup exists with the right

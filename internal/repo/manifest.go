@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,10 +19,26 @@ const FormatVersion = 1
 // ManifestName is the object that makes a backup exist.
 const ManifestName = "manifest.json"
 
-// Classes of backups, each kept for a different time.
+// Classes of backups, each kept for a different time. All but full are
+// incremental: they hold what changed since another backup, their parent.
 const (
-	ClassFull = "full"
+	ClassFull     = "full"
+	ClassDaily    = "daily"    // since the last full backup
+	ClassHourly4  = "hourly4"  // since the last daily or full backup
+	ClassFrequent = "frequent" // since the last backup of any class
 )
+
+// Classes lists the physical backup classes, longest kept first.
+var Classes = []string{ClassFull, ClassDaily, ClassHourly4, ClassFrequent}
+
+// MaxChain is the largest number of backups one restore may need.
+const MaxChain = 32
+
+// Ref locates another backup of the same server.
+type Ref struct {
+	Class string `json:"class"`
+	ID    string `json:"id"`
+}
 
 // Manifest describes one published backup.
 type Manifest struct {
@@ -29,7 +47,7 @@ type Manifest struct {
 	ID          string     `json:"id"`
 	Server      string     `json:"server"`
 	Class       string     `json:"class"`
-	Parent      string     `json:"parent,omitempty"`
+	Ancestors   []Ref      `json:"ancestors,omitempty"` // needed to restore this one; full backup first, parent last
 	StartedAt   time.Time  `json:"started_at"`
 	EndedAt     time.Time  `json:"ended_at"` // the moment the backup restores to
 	UploadedAt  time.Time  `json:"uploaded_at"`
@@ -51,11 +69,28 @@ type Postgres struct {
 	Arch             string `json:"arch,omitempty"`
 	Image            string `json:"image,omitempty"`
 	ImageDigest      string `json:"image_digest,omitempty"`
-	RestoredBytes    int64  `json:"restored_bytes"` // size of the data directory without WAL
+	RestoredBytes    int64  `json:"restored_bytes"` // size of the unpacked files without WAL
+	// ManifestSHA256 is the hash of PostgreSQL's own backup manifest. The server
+	// needs that file for the next incremental backup and keeps a copy.
+	ManifestSHA256 string `json:"manifest_sha256"`
 }
 
 // Major returns the major version, for example 18.
 func (p Postgres) Major() int { return p.VersionNum / 10000 }
+
+// Ref returns the location of this backup.
+func (m *Manifest) Ref() Ref { return Ref{m.Class, m.ID} }
+
+// ParseLSN converts a WAL position such as 0/2000028.
+func ParseLSN(s string) (uint64, error) {
+	hi, lo, ok := strings.Cut(s, "/")
+	h, err1 := strconv.ParseUint(hi, 16, 32)
+	l, err2 := strconv.ParseUint(lo, 16, 32)
+	if !ok || err1 != nil || err2 != nil {
+		return 0, fmt.Errorf("invalid WAL position %q", s)
+	}
+	return h<<32 | l, nil
+}
 
 // Encryption names the keys that open a backup.
 type Encryption struct {
@@ -146,12 +181,15 @@ func (m *Manifest) validate() error {
 		return fmt.Errorf("manifest has an invalid backup ID %q", m.ID)
 	case !ValidServerName(m.Server):
 		return fmt.Errorf("manifest has an invalid server name %q", m.Server)
-	case m.Class != ClassFull:
+	case !slices.Contains(Classes, m.Class):
 		return fmt.Errorf("manifest has an unknown class %q", m.Class)
 	case m.Encryption.Scheme != "age":
 		return fmt.Errorf("manifest has an unknown encryption scheme %q", m.Encryption.Scheme)
 	case len(m.Files) == 0:
 		return errors.New("manifest lists no files")
+	}
+	if err := m.validateChain(); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for _, f := range m.Files {
@@ -167,6 +205,34 @@ func (m *Manifest) validate() error {
 				return fmt.Errorf("manifest has an invalid object entry %q in %s", o.Name, f.Name)
 			}
 		}
+	}
+	return nil
+}
+
+func (m *Manifest) validateChain() error {
+	if (m.Class == ClassFull) != (len(m.Ancestors) == 0) {
+		return fmt.Errorf("manifest lists %d ancestors for a %s backup", len(m.Ancestors), m.Class)
+	}
+	if len(m.Ancestors) >= MaxChain {
+		return fmt.Errorf("manifest lists %d ancestors, more than the limit", len(m.Ancestors))
+	}
+	seen := map[string]bool{m.ID: true}
+	for i, a := range m.Ancestors {
+		if !idRE.MatchString(a.ID) || seen[a.ID] || !slices.Contains(Classes, a.Class) || (a.Class == ClassFull) != (i == 0) {
+			return fmt.Errorf("manifest has an invalid ancestor %q", a.Class+"/"+a.ID)
+		}
+		seen[a.ID] = true
+	}
+	start, err := ParseLSN(m.Postgres.StartLSN)
+	if err != nil {
+		return err
+	}
+	end, err := ParseLSN(m.Postgres.EndLSN)
+	if err != nil {
+		return err
+	}
+	if end < start {
+		return errors.New("manifest has an end position before its start")
 	}
 	return nil
 }

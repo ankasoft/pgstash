@@ -23,10 +23,11 @@ import (
 	"github.com/ankasoft/pgstash/internal/repo"
 )
 
-// Names of the files in a physical backup.
+// Names of the files in a physical backup. The names of the archives go on with
+// the extension of their compression.
 const (
-	FileBase     = "base.tar.zst"
-	FileWAL      = "pg_wal.tar.zst"
+	FileBase     = "base.tar"
+	FileWAL      = "pg_wal.tar"
 	FileManifest = "backup_manifest.zst"
 )
 
@@ -60,14 +61,27 @@ func NewTarget(ctx context.Context, c *config.Config, s *config.Server) (*Target
 	return t, nil
 }
 
-// Run takes a full backup of one server and publishes it.
-func Run(ctx context.Context, c *config.Config, s *config.Server, r *repo.Repo, version string, log *slog.Logger) (*repo.Manifest, error) {
+// extensions that pg_basebackup gives to compressed archives.
+var extensions = map[string]string{"zstd": ".zst", "gzip": ".gz", "lz4": ".lz4", "none": ""}
+
+// spoolNames returns the archives that pg_basebackup writes.
+func spoolNames(compression string) (base, wal string) {
+	method, _, _ := strings.Cut(compression, ":")
+	base, wal = FileBase+extensions[method], FileWAL
+	if method == "gzip" { // the only method it uses for WAL as well
+		wal += extensions[method]
+	}
+	return base, wal
+}
+
+// Run takes a backup of one server and publishes it.
+func Run(ctx context.Context, c *config.Config, s *config.Server, r *repo.Repo, class, version string, log *slog.Logger) (*repo.Manifest, error) {
 	to, err := crypt.ParseRecipients(c.Encryption.PublicKeys)
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(c.SpoolDir, s.Name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, parentsDir), 0o700); err != nil {
 		return nil, err
 	}
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
@@ -106,13 +120,27 @@ func Run(ctx context.Context, c *config.Config, s *config.Server, r *repo.Repo, 
 	}
 
 	// Find out about unreachable storage before putting load on the server.
-	if err := r.Reachable(ctx); err != nil {
+	published, bad, err := r.List(ctx, s.Name)
+	if err != nil {
 		return nil, fmt.Errorf("storage: %w", err)
+	}
+	for _, b := range bad {
+		log.Warn("a stored backup can't be used", "key", b.Key, "error", b.Err)
+	}
+	var parent *repo.Manifest
+	if class != repo.ClassFull {
+		if parent, err = chooseParent(dir, class, published, info, s.Name, time.Now()); err != nil {
+			return nil, err
+		}
+	}
+
+	if n := len(published); n > 0 && len(marked(info.Slots, s.Name)) > 0 && !marked(info.Slots, s.Name)[markOf(published[n-1].ID)] {
+		log.Warn("the newest backup is not part of this server's history. Either the server was rolled back, or another one stores its backups under the same name", "id", published[n-1].ID)
 	}
 
 	started := time.Now().UTC().Truncate(time.Second)
 	m := &repo.Manifest{
-		ToolVersion: version, ID: repo.NewID(started), Server: s.Name, Class: repo.ClassFull, StartedAt: started,
+		ToolVersion: version, ID: repo.NewID(started), Server: s.Name, Class: class, StartedAt: started,
 		Encryption: repo.Encryption{Scheme: "age", Recipients: c.Encryption.PublicKeys},
 		Postgres: repo.Postgres{
 			Version: info.Version, VersionNum: info.VersionNum, DataChecksums: info.DataChecksums,
@@ -128,34 +156,64 @@ func Run(ctx context.Context, c *config.Config, s *config.Server, r *repo.Repo, 
 	}
 	defer os.RemoveAll(job)
 
-	log.Info("reading from PostgreSQL", "server", s.Name, "version", info.Version, "id", m.ID)
-	if err := baseBackup(ctx, t, job); err != nil {
+	parentManifest := ""
+	if parent != nil {
+		m.Ancestors = append(slices.Clone(parent.Ancestors), parent.Ref())
+		parentManifest = parentFile(dir, parent.ID)
+	}
+	log.Info("reading from PostgreSQL", "server", s.Name, "version", info.Version, "class", class, "id", m.ID)
+	if err := baseBackup(ctx, t, job, parentManifest); err != nil {
 		return nil, err
 	}
 	m.EndedAt = time.Now().UTC().Truncate(time.Second)
-	bm, err := checkSpool(job)
+	base, wal := spoolNames(s.Compression)
+	bm, err := checkSpool(job, base, wal)
 	if err != nil {
 		return nil, err
 	}
 	m.Postgres.SystemIdentifier, m.Postgres.Timeline = bm.SystemIdentifier, bm.Timeline
 	m.Postgres.StartLSN, m.Postgres.EndLSN, m.Postgres.RestoredBytes = bm.StartLSN, bm.EndLSN, bm.TotalBytes
-	log.Info("read finished, uploading", "took", time.Since(started).Round(time.Second))
-
-	w := r.NewWriter(m, to)
-	for _, f := range []struct {
-		name, path string
-		compress   bool
-	}{
-		{FileBase, "base.tar.zst", false},
-		{FileWAL, "pg_wal.tar", true}, // pg_basebackup doesn't compress it
-		{FileManifest, "backup_manifest", true},
-	} {
-		if err := addFile(ctx, w, f.name, filepath.Join(job, f.path), f.compress); err != nil {
+	if m.Postgres.ManifestSHA256, err = hashFile(filepath.Join(job, "backup_manifest")); err != nil {
+		return nil, err
+	}
+	if parent != nil {
+		if err := repo.Follows(parent, m); err != nil {
 			return nil, err
 		}
 	}
+	marks, markErr := writeMarker(ctx, t, info, m.ID, bm.EndLSN, published)
+	if parent != nil && !marks[markOf(parent.ID)] {
+		return nil, errors.Join(errors.New("the server no longer has its record of the parent backup. It may have been rolled back during this backup, so the result can't be trusted"), markErr)
+	}
+	if markErr != nil {
+		log.Warn("incremental backups can't build on this one, because its marker could not be stored on the server", "error", markErr)
+	}
+	log.Info("read finished, uploading", "took", time.Since(started).Round(time.Second))
+
+	w := r.NewWriter(m, to)
+	for _, name := range []string{base, wal, "backup_manifest"} {
+		// Unused WAL is mostly zeros, so this pays off even without compression
+		// of the data.
+		stored, compress := name, name != base && !strings.HasSuffix(name, ".gz")
+		if compress {
+			stored += ".zst"
+		}
+		if err := addFile(ctx, w, stored, filepath.Join(job, name), compress); err != nil {
+			return nil, err
+		}
+	}
+	// Before publishing, so that a published backup always has its local copy.
+	if err := os.Rename(filepath.Join(job, "backup_manifest"), parentFile(dir, m.ID)); err != nil {
+		return nil, err
+	}
 	if err := w.Publish(ctx); err != nil {
 		return nil, fmt.Errorf("publish backup: %w", err)
+	}
+	if markErr == nil {
+		marks[markOf(m.ID)] = true
+	}
+	if err := pruneParents(dir, newestOfEach(append(published, m), marks)); err != nil {
+		log.Warn("could not remove old files", "error", err)
 	}
 	log.Info("backup published", "id", m.ID, "size", fsutil.Size(m.StoredBytes()), "took", time.Since(started).Round(time.Second))
 	return m, nil
@@ -179,7 +237,7 @@ func removeLeftovers(dir string, log *slog.Logger) error {
 	return nil
 }
 
-func baseBackup(ctx context.Context, t *Target, job string) error {
+func baseBackup(ctx context.Context, t *Target, job, parentManifest string) error {
 	s := t.Server
 	floor := int64(s.MinFreeGB * (1 << 30))
 	if err := fsutil.CheckFree(job, floor); err != nil {
@@ -188,7 +246,7 @@ func baseBackup(ctx context.Context, t *Target, job string) error {
 	ctx, cancel := fsutil.WatchFree(ctx, job, floor)
 	defer cancel()
 	args := []string{
-		"-D", job, "-Ft", "-X", "stream", "-Z", "client-" + s.Compression, "-c", s.Checkpoint,
+		"-D", job, "-Ft", "-X", "stream", "-Z", compressArg(s.Compression), "-c", s.Checkpoint,
 		"--no-password", "--label", "pgstash",
 		// The files are temporary, so forcing them to disk would only add load.
 		"--no-sync",
@@ -196,12 +254,25 @@ func baseBackup(ctx context.Context, t *Target, job string) error {
 	if s.MaxRate != "" {
 		args = append(args, "--max-rate", s.MaxRate)
 	}
-	return t.Runner.Run(ctx, pg.Tool{Name: "pg_basebackup", Args: args, Env: t.Conn.Env(), Mounts: append(t.Conn.Mounts(), pg.Mount{Path: job})})
+	mounts := append(t.Conn.Mounts(), pg.Mount{Path: job})
+	if parentManifest != "" {
+		args = append(args, "--incremental", parentManifest)
+		mounts = append(mounts, pg.Mount{Path: parentManifest, ReadOnly: true})
+	}
+	return t.Runner.Run(ctx, pg.Tool{Name: "pg_basebackup", Args: args, Env: t.Conn.Env(), Mounts: mounts})
+}
+
+// compressArg makes the limited client compress, not the database server.
+func compressArg(compression string) string {
+	if compression == "none" {
+		return "none"
+	}
+	return "client-" + compression
 }
 
 // checkSpool makes sure the backup has exactly the files we know how to
 // restore. An extra tar means a tablespace was created after the first check.
-func checkSpool(job string) (*pg.BackupManifest, error) {
+func checkSpool(job, base, wal string) (*pg.BackupManifest, error) {
 	es, err := os.ReadDir(job)
 	if err != nil {
 		return nil, err
@@ -210,7 +281,7 @@ func checkSpool(job string) (*pg.BackupManifest, error) {
 	for _, e := range es {
 		names = append(names, e.Name())
 	}
-	if want := []string{"backup_manifest", "base.tar.zst", "pg_wal.tar"}; !slices.Equal(names, want) {
+	if want := []string{"backup_manifest", base, wal}; !slices.Equal(names, want) {
 		return nil, fmt.Errorf("pg_basebackup wrote %s, expected %s; a tablespace may have been added during the backup", strings.Join(names, ", "), strings.Join(want, ", "))
 	}
 	f, err := os.Open(filepath.Join(job, "backup_manifest"))

@@ -226,10 +226,15 @@ func TestExternalRoundTrip(t *testing.T) {
 	if out := s.pgstash("check", "--config", s.config); strings.Contains(out, "FAIL") || strings.Contains(out, "could not delete") {
 		t.Error(out)
 	}
-	sum := s.sql("select sum(hashtext(a::text || b::text || i)::bigint) from noise")
 	start := time.Now()
-	id := s.backup()
-	t.Logf("backup took %s", time.Since(start).Round(time.Second))
+	s.backup()
+	t.Logf("full backup took %s", time.Since(start).Round(time.Second))
+	s.sql("update noise set a = gen_random_uuid() where i % 1000 < 20")
+	sum := s.sql("select sum(hashtext(a::text || b::text || i)::bigint) from noise")
+	start = time.Now()
+	s.backupClass("daily")
+	id := s.backupClass("frequent")
+	t.Logf("two incremental backups took %s", time.Since(start).Round(time.Second))
 	s.expectClean()
 	docker("rm", "-f", "-v", s.container)
 

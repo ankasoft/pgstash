@@ -9,7 +9,9 @@ import (
 	"path"
 	"path/filepath"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 
 	"github.com/ankasoft/pgstash/internal/pg"
 )
@@ -75,12 +77,30 @@ func (x *extractor) file(name string, mode os.FileMode, r io.Reader) error {
 	return x.own(name)
 }
 
-func unzstd(r io.Reader, fn func(io.Reader) error) error {
-	d, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
-	if err != nil {
-		return err
+// unpack decompresses r, whose format is given by a file name extension.
+func unpack(r io.Reader, ext string, fn func(io.Reader) error) error {
+	var d io.Reader
+	switch ext {
+	case ".zst":
+		z, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
+		if err != nil {
+			return err
+		}
+		defer z.Close()
+		d = z
+	case ".gz":
+		z, err := gzip.NewReader(r)
+		if err != nil {
+			return err
+		}
+		d = z
+	case ".lz4":
+		d = struct{ io.Reader }{lz4.NewReader(r)} // its WriteTo reports EOF as an error
+	case ".tar":
+		d = r
+	default:
+		return fmt.Errorf("unknown compression %q; a newer version of pgstash may support it", ext)
 	}
-	defer d.Close()
 	if err := fn(d); err != nil {
 		return err
 	}
@@ -94,10 +114,10 @@ func unzstd(r io.Reader, fn func(io.Reader) error) error {
 // maxPadding allows for the zero blocks tar programs add at the end.
 const maxPadding = 1 << 20
 
-// untar unpacks a zstd compressed tar below prefix.
-func (x *extractor) untar(prefix string) func(io.Reader) error {
+// untar unpacks a compressed tar below prefix.
+func (x *extractor) untar(prefix, ext string) func(io.Reader) error {
 	return func(r io.Reader) error {
-		return unzstd(r, func(r io.Reader) error {
+		return unpack(r, ext, func(r io.Reader) error {
 			t := tar.NewReader(r)
 			files := 0
 			for {

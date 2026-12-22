@@ -29,18 +29,18 @@ func spool(t *testing.T, manifest string, extra ...string) string {
 }
 
 func TestCheckSpool(t *testing.T) {
-	m, err := checkSpool(spool(t, pgManifest))
+	m, err := checkSpool(spool(t, pgManifest), "base.tar.zst", "pg_wal.tar")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m.SystemIdentifier != "7586000000000000001" || m.Timeline != 3 || m.EndLSN != "0/2000120" || m.FileCount != 2 || m.TotalBytes != 8419 {
 		t.Errorf("got %+v", m)
 	}
-	if _, err := checkSpool(spool(t, pgManifest, "16384.tar.zst")); err == nil || !strings.Contains(err.Error(), "tablespace") {
+	if _, err := checkSpool(spool(t, pgManifest, "16384.tar.zst"), "base.tar.zst", "pg_wal.tar"); err == nil || !strings.Contains(err.Error(), "tablespace") {
 		t.Errorf("a tablespace added during the backup: %v", err)
 	}
 	for _, bad := range []string{"", "[]", pgManifest[:len(pgManifest)-30], strings.Replace(pgManifest, `"System-Identifier": 7586000000000000001,`, "", 1)} {
-		if _, err := checkSpool(spool(t, bad)); err == nil {
+		if _, err := checkSpool(spool(t, bad), "base.tar.zst", "pg_wal.tar"); err == nil {
 			t.Errorf("accepted an invalid backup_manifest of %d bytes", len(bad))
 		}
 	}

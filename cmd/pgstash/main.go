@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -35,7 +36,7 @@ const usage = `pgstash backs up PostgreSQL to S3 compatible storage.
 Usage:
   pgstash keygen <file>                    create a private key, print its public key
   pgstash check [server]                   test the configuration, storage and servers
-  pgstash backup <server>                  take a full backup now
+  pgstash backup <server> [--class CLASS]  take a full, daily, hourly4 or frequent backup
   pgstash list <server>                    list the backups of a server
   pgstash restore <server> [flags]         restore a backup into a new directory
   pgstash version
@@ -136,9 +137,13 @@ func keygen(args []string) error {
 func runBackup(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
+	class := fs.String("class", repo.ClassFull, "`class` of the backup. full is complete; daily, hourly4 and frequent store what changed since the last full, the last daily, and the last backup of any class")
 	pos, err := parse(fs, args, 1, 1)
 	if err != nil {
 		return err
+	}
+	if !slices.Contains(repo.Classes, *class) {
+		return usageError{fmt.Sprintf("unknown class %q; use %s", *class, strings.Join(repo.Classes, ", "))}
 	}
 	c, err := config.Load(*cfg)
 	if err != nil {
@@ -152,7 +157,7 @@ func runBackup(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	m, err := backup.Run(ctx, c, s, r, version, log)
+	m, err := backup.Run(ctx, c, s, r, *class, version, log)
 	if err != nil {
 		return err
 	}
@@ -184,9 +189,9 @@ func list(ctx context.Context, args []string) error {
 		fmt.Printf("No backups of %s.\n", pos[0])
 	} else {
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, "ID\tRESTORES TO\tCLASS\tPOSTGRES\tSTORED\tRESTORED")
+		fmt.Fprintln(w, "ID\tRESTORES TO\tCLASS\tPARTS\tPOSTGRES\tSTORED")
 		for _, m := range ms {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.EndedAt.Local().Format("2006-01-02 15:04:05"), m.Class, m.Postgres.Version, fsutil.Size(m.StoredBytes()), fsutil.Size(m.Postgres.RestoredBytes))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", m.ID, m.EndedAt.Local().Format("2006-01-02 15:04:05"), m.Class, len(m.Ancestors)+1, m.Postgres.Version, fsutil.Size(m.StoredBytes()))
 		}
 		w.Flush()
 	}
@@ -250,6 +255,10 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	chain, err := repo.Chain(ms, m)
+	if err != nil {
+		return err
+	}
 	abs, err := filepath.Abs(*to)
 	if err != nil {
 		return err
@@ -262,7 +271,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 	start := time.Now()
-	res, err := restore.Run(ctx, r, m, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30)), NoStart: *noStart}, log)
+	res, err := restore.Run(ctx, r, chain, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30)), NoStart: *noStart}, log)
 	if err != nil {
 		return err
 	}
@@ -374,6 +383,9 @@ func checkServer(ctx context.Context, c *config.Config, s *config.Server) (strin
 	note := " (PostgreSQL " + i.Version
 	if !i.DataChecksums {
 		note += ", page checksums are off: damage in the live data can go unnoticed"
+	}
+	if !i.SummarizeWAL {
+		note += ", summarize_wal is off: only full backups are possible"
 	}
 	if i.UnloggedTables > 0 {
 		note += fmt.Sprintf(", %d unlogged table(s) in %s: their content is not backed up", i.UnloggedTables, s.Database)
