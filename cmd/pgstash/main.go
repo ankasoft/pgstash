@@ -24,6 +24,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/restore"
+	"github.com/ankasoft/pgstash/internal/runner"
 )
 
 // version is set at build time.
@@ -35,11 +36,18 @@ const usage = `pgstash backs up PostgreSQL to S3 compatible storage.
 
 Usage:
   pgstash keygen <file>                    create a private key, print its public key
-  pgstash check [server]                   test the configuration, storage and servers
+  pgstash check [server] [--locks] [--notify]
+                                           test the configuration, storage and servers;
+                                           also bucket locks, or send a test message
+  pgstash schedule on|off                  switch scheduled backups on or off
+  pgstash status [server]                  show the last and next backups, and problems
   pgstash backup <server> [--class CLASS]  take a full, daily, hourly4 or frequent backup,
                                            or a dump made with pg_dump
   pgstash list <server>                    list the backups of a server
   pgstash restore <server> [flags]         restore a backup into a new directory
+  pgstash prune <server> [--dry-run]       delete expired backups now; the schedule does
+                                           this once a day
+  pgstash run                              take the backups that are due; for the timer
   pgstash version
 
 Every command except keygen and version accepts --config (default ` + defaultConfig + `).
@@ -84,6 +92,14 @@ func run(ctx context.Context, args []string) error {
 		return list(ctx, args)
 	case "restore":
 		return runRestore(ctx, args, log)
+	case "run":
+		return runDue(ctx, args, log)
+	case "schedule":
+		return scheduleCommand(ctx, args)
+	case "status":
+		return status(ctx, args)
+	case "prune":
+		return prune(ctx, args, log)
 	case "version":
 		fmt.Println("pgstash", version)
 		return nil
@@ -154,11 +170,7 @@ func runBackup(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	r, err := c.Repo()
-	if err != nil {
-		return err
-	}
-	m, err := backup.Run(ctx, c, s, r, *class, version, log)
+	m, err := runner.Backup(ctx, c, s, *class, version, log)
 	if err != nil {
 		return err
 	}
@@ -256,7 +268,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	for _, b := range bad {
 		log.Warn("skipped a damaged backup", "key", b.Key, "error", b.Err)
 	}
-	m, err := pick(ms, *id)
+	m, err := pick(ms, bad, *id)
 	if err != nil {
 		return err
 	}
@@ -274,6 +286,11 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major(), m.Class == repo.ClassDump); err != nil {
 		return err
+	}
+	if release, err := lister.Pin(ctx, m); err != nil {
+		log.Warn("could not mark the backup as being restored. If it is about to expire, it may be deleted before the download ends", "error", err)
+	} else {
+		defer release()
 	}
 	start := time.Now()
 	if m.Class == repo.ClassDump {
@@ -322,9 +339,14 @@ func answerSoon(c *config.Config, attempts int) {
 	}
 }
 
-func pick(ms []*repo.Manifest, id string) (*repo.Manifest, error) {
+func pick(ms []*repo.Manifest, bad []repo.BadBackup, id string) (*repo.Manifest, error) {
+	for _, b := range bad {
+		if strings.Contains(b.Key, "/"+id+"/") {
+			return nil, fmt.Errorf("backup %s can't be restored: %w", id, b.Err)
+		}
+	}
 	if len(ms) == 0 {
-		return nil, errors.New("there are no backups of this server")
+		return nil, errors.New("there are no usable backups of this server")
 	}
 	if id == "latest" || id == "latest-dump" {
 		for _, m := range slices.Backward(ms) {
@@ -345,6 +367,8 @@ func pick(ms []*repo.Manifest, id string) (*repo.Manifest, error) {
 func check(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
+	locks := fs.Bool("locks", false, "find out whether a bucket lock protects the backups, by trying to delete a small test object")
+	message := fs.Bool("notify", false, "send a test message")
 	pos, err := parse(fs, args, 0, 1)
 	if err != nil {
 		return err
@@ -374,6 +398,19 @@ func check(ctx context.Context, args []string) error {
 		note, err = checkStorage(ctx, r)
 	}
 	report("storage", err, note)
+	reachable := err == nil
+	n, err := c.Notifier()
+	switch {
+	case err != nil:
+		report("notifications", err, "")
+	case *message:
+		note, err := checkNotify(ctx, n)
+		report("notifications", err, note)
+	case len(n.Channels()) == 0:
+		report("notifications", nil, " (none configured: nobody will hear about failed backups)")
+	default:
+		report("notifications", nil, " ("+strings.Join(n.Channels(), ", ")+")")
+	}
 	for i := range c.Servers {
 		s := &c.Servers[i]
 		if len(pos) == 1 && s.Name != pos[0] {
@@ -381,6 +418,16 @@ func check(ctx context.Context, args []string) error {
 		}
 		note, err := checkServer(ctx, c, s)
 		report("server "+s.Name, err, note)
+		if *locks && reachable {
+			protected, open, err := checkLocks(ctx, r, s)
+			note = " (protected: " + strings.Join(protected, ", ") + ")"
+			if len(protected) == 0 {
+				note = " (none: whoever gets into this machine can delete its backups)"
+			} else if len(open) > 0 {
+				note += ", not protected: " + strings.Join(open, ", ")
+			}
+			report("bucket locks of "+s.Name, err, note)
+		}
 	}
 	if len(pos) == 1 {
 		if _, err := c.Server(pos[0]); err != nil {

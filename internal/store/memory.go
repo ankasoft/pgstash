@@ -7,12 +7,17 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Memory is an in-memory Store for tests.
 type Memory struct {
 	mu      sync.Mutex
 	objects map[string][]byte
+	stored  map[string]time.Time
+
+	// Now is the clock of the store.
+	Now func() time.Time
 
 	// FailWrite, if set, is called before each write and can inject an error.
 	FailWrite func(key string) error
@@ -21,7 +26,9 @@ type Memory struct {
 	FailRead func(key string, offset int64) (after int64, err error)
 }
 
-func NewMemory() *Memory { return &Memory{objects: map[string][]byte{}} }
+func NewMemory() *Memory {
+	return &Memory{objects: map[string][]byte{}, stored: map[string]time.Time{}, Now: time.Now}
+}
 
 type memWriter struct {
 	m    *Memory
@@ -47,6 +54,7 @@ func (w *memWriter) Commit() error {
 	w.m.mu.Lock()
 	defer w.m.mu.Unlock()
 	w.m.objects[w.key] = bytes.Clone(w.buf.Bytes())
+	w.m.stored[w.key] = w.m.Now()
 	w.done = true
 	return nil
 }
@@ -89,7 +97,7 @@ func (m *Memory) Stat(_ context.Context, key string) (Object, error) {
 	if !ok {
 		return Object{}, ErrNotFound
 	}
-	return Object{key, int64(len(b))}, nil
+	return Object{key, int64(len(b)), m.stored[key]}, nil
 }
 
 func (m *Memory) List(_ context.Context, prefix string) ([]Object, error) {
@@ -98,7 +106,7 @@ func (m *Memory) List(_ context.Context, prefix string) ([]Object, error) {
 	var out []Object
 	for k, b := range m.objects {
 		if strings.HasPrefix(k, prefix) {
-			out = append(out, Object{k, int64(len(b))})
+			out = append(out, Object{k, int64(len(b)), m.stored[k]})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })

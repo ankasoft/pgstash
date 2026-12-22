@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -268,7 +269,7 @@ func (s *server) expectClean() {
 	}
 	es, _ := os.ReadDir(filepath.Join(s.dir, "spool", s.name))
 	for _, e := range es {
-		if e.Name() != "lock" && e.Name() != "parents" {
+		if !slices.Contains([]string{"lock", "parents", "cache", "state.json"}, e.Name()) {
 			s.t.Errorf("left in the spool directory: %s", e.Name())
 		}
 	}

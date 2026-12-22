@@ -26,6 +26,16 @@ The format is not frozen until the first release.
   `20261222T143000Z-k3v9x2ma`. Every attempt gets a new one. A locked object
   can't be overwritten, so pgstash never writes to the same key twice on purpose.
 
+Next to the classes there are two more prefixes. Neither may have a bucket lock:
+
+- `check/` holds a test object while `pgstash check` runs.
+- `restoring/<server>/<backup-id>/` holds a small object while that backup is being
+  restored, on whatever machine. Old backups are not deleted while they are
+  restored. If the object is left behind, it stops counting after 3 days.
+
+A location without a `manifest.json` is an upload that failed or is still running.
+It is deleted when nothing has been added to it for 3 days.
+
 ## Files and objects
 
 A backup consists of **files**. Each file is encrypted as a single stream, and
@@ -93,6 +103,26 @@ To remove pgstash from a server, drop the slot:
 select pg_drop_replication_slot(slot_name) from pg_replication_slots
  where slot_name like 'pgstash\_%' and not active;
 ```
+
+A backup that takes long to upload doesn't hold up the others. They go on with the
+old chain until the new full backup is published, and then move to that one.
+
+## Which backups are deleted
+
+Once a day, pgstash deletes backups that are older than the configured time plus
+one day. All of these stay:
+
+- every backup that a remaining one needs
+- the newest usable backup of each class, however old it is
+- all backups, if no new one has arrived for 3 days
+- all backups, if there is a manifest that pgstash can't read, for example from a
+  newer version
+
+Age is measured with the clock of the storage service, not of the server.
+
+`manifest.json` is deleted first, so a deletion that was interrupted leaves no
+backup that looks complete. If storage refuses because of a bucket lock, the next
+run tries again.
 
 ## `manifest.json`
 

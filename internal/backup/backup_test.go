@@ -51,7 +51,7 @@ func TestLeftoversAreRemovedCarefully(t *testing.T) {
 	for _, n := range []string{"20261222T143000Z-k3v9x2ma", "important", "20261222"} {
 		os.MkdirAll(filepath.Join(dir, n, "x"), 0o700)
 	}
-	if err := removeLeftovers(dir, slog.New(slog.DiscardHandler)); err != nil {
+	if err := removeLeftovers(dir, nil, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 	es, _ := os.ReadDir(dir)

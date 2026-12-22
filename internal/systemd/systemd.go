@@ -1,0 +1,124 @@
+// Package systemd installs the timer that starts scheduled backups.
+package systemd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	service = "pgstash.service"
+	timer   = "pgstash.timer"
+)
+
+// Dir is where the units go.
+var Dir = "/etc/systemd/system"
+
+// Units returns the content of both files. The service gives way to everything
+// else on the machine: it only gets processor time and disk access that others
+// leave over.
+func Units(exe, config string) (map[string]string, error) {
+	for _, p := range []string{exe, config} {
+		if !filepath.IsAbs(p) || strings.ContainsAny(p, "%$\"'\\ \t\n") {
+			return nil, fmt.Errorf("%q can't be used in a systemd unit; use an absolute path without spaces and special characters", p)
+		}
+	}
+	return map[string]string{
+		service: `# Written by "pgstash schedule on". Changes are lost when it runs again;
+# use "systemctl edit pgstash.service" instead.
+[Unit]
+Description=pgstash PostgreSQL backups
+Documentation=https://github.com/ankasoft/pgstash
+Wants=network-online.target
+After=network-online.target docker.service postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=` + exe + ` run --config ` + config + `
+# Only pgstash gets the signal, and stops its programs in order.
+KillMode=mixed
+TimeoutStopSec=60
+Nice=10
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+OOMScoreAdjust=500
+ProtectSystem=full
+`,
+		timer: `# Written by "pgstash schedule on".
+[Unit]
+Description=Start pgstash every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`,
+	}, nil
+}
+
+func systemctl(ctx context.Context, args ...string) error {
+	out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Available reports whether this machine was started by systemd.
+func Available() bool {
+	_, err := os.Stat("/run/systemd/system")
+	return err == nil
+}
+
+// Install writes the units and starts the timer.
+func Install(ctx context.Context, exe, config string) error {
+	units, err := Units(exe, config)
+	if err != nil {
+		return err
+	}
+	for name, text := range units {
+		p := filepath.Join(Dir, name)
+		if err := os.WriteFile(p+".tmp", []byte(text), 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(p+".tmp", p); err != nil {
+			return err
+		}
+	}
+	if err := systemctl(ctx, "daemon-reload"); err != nil {
+		return err
+	}
+	return systemctl(ctx, "enable", "--now", timer)
+}
+
+// Remove stops the timer and removes the units. A backup that is running goes on.
+func Remove(ctx context.Context) error {
+	if _, err := os.Stat(filepath.Join(Dir, timer)); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err := systemctl(ctx, "disable", "--now", timer); err != nil {
+		return err
+	}
+	for _, name := range []string{timer, service} {
+		if err := os.Remove(filepath.Join(Dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return systemctl(ctx, "daemon-reload")
+}
+
+// Active reports whether the timer is running.
+func Active(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", timer).Run() == nil
+}

@@ -21,6 +21,13 @@ public_keys = [
   "age1...", # recovery key, stored somewhere else
 ]
 
+# Where problems are reported. "pgstash check --notify" sends a test message.
+[notify]
+# telegram_token_file = "/etc/pgstash/telegram-token" # chmod 600
+# telegram_chat_id = "123456789"
+# Receives a POST request with JSON: server, host, status, text and time.
+# webhook_url_file = "/etc/pgstash/webhook-url"       # chmod 600
+
 # One section per PostgreSQL server on this machine. It needs a user with the
 # REPLICATION attribute and a matching pg_hba.conf line:
 #
@@ -44,6 +51,23 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # port = 5432
 # database = "postgres"       # any database the user can connect to
 
+# Schedule, in the time zone of this machine. Full and daily backups are taken at
+# night. If the weekly full backup fails, the next night has another try.
+# every = "30m"               # or "15m", "1h"
+# night = "03:00"
+# night_hours = 5             # how long after that a full backup may still start
+# full_day = "sunday"
+# ping_url = "https://..."    # requested after every backup, for a service that
+#                             # raises the alarm when this machine goes silent
+
+# How many days backups are kept. One day is added to each. A backup that others
+# still need stays longer, and the newest of each kind is never deleted.
+# keep_full = 40
+# keep_daily = 28
+# keep_hourly4 = 7            # one every 4 hours
+# keep_frequent = 2
+# keep_dump = 7
+
 # Limits. They apply to the backup programs, not to PostgreSQL itself.
 # cpus = 1                    # Docker only
 # memory = "512m"             # Docker only
@@ -52,7 +76,12 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # compression = "zstd:1"      # up to zstd:19, lz4, gzip:1 to gzip:9, or none
 # min_free_gb = 5             # stop rather than fill the disk
 
-# For "pgstash backup <server> --class dump". The user must be able to read
+# pg_dump, in addition to the backups above. No other backup of this server is
+# taken while it runs, so think twice with a large database.
+dump = "off"                  # or "daily", "weekly"
+# dump_at = "02:00"
+#
+# The user must be able to read
 # everything, including password hashes, so a second one is a good idea:
 #
 #   create role pgstash_dump login password '...';

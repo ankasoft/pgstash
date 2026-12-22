@@ -48,8 +48,8 @@ func TestIncrementalChain(t *testing.T) {
 			if n := strings.Count(out, "\n"); n != 5 {
 				t.Errorf("want 5 backups:\n%s", out)
 			}
-			if es, _ := os.ReadDir(filepath.Join(s.dir, "spool", s.name, "parents")); len(es) != 4 {
-				t.Errorf("%d local manifests, want one for each class", len(es))
+			if es, _ := os.ReadDir(filepath.Join(s.dir, "spool", s.name, "parents")); len(es) != 5 {
+				t.Errorf("%d local manifests, want the newest of each class and the one before", len(es))
 			}
 			docker("rm", "-f", "-v", s.container)
 
@@ -70,7 +70,7 @@ func TestIncrementalChain(t *testing.T) {
 			if err := testStore().Delete(t.Context(), gone); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := m.restore(s.keys[0], last); err == nil || !strings.Contains(err.Error(), hourly+" is incomplete") {
+			if _, err := m.restore(s.keys[0], last); err == nil || !strings.Contains(err.Error(), hourly+", which is missing or damaged") {
 				t.Errorf("a chain with a missing part: %v", err)
 			}
 			if _, err := m.restore(s.keys[0], daily); err != nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
 )
@@ -33,14 +34,28 @@ type DumpedDatabase struct {
 const listDatabases = `select coalesce(json_agg(datname order by datname), '[]') from pg_database where datallowconn and not datistemplate;`
 
 // dump streams pg_dump of every database to storage, without using local disk.
-func dump(ctx context.Context, j *job, w *repo.Writer, r *repo.Repo, log *slog.Logger) error {
-	s := j.t.Server
+func (x *Session) dump(ctx context.Context) (*repo.Manifest, error) {
+	j, err := x.begin(ctx, repo.ClassDump)
+	if err != nil {
+		return nil, err
+	}
 	if err := j.info.SupportedVersion(); err != nil {
-		return err
+		return nil, err
 	}
-	if err := r.Reachable(ctx); err != nil {
-		return fmt.Errorf("storage: %w", err)
+	if err := x.repo.Reachable(ctx); err != nil {
+		return nil, fmt.Errorf("storage: %w", err)
 	}
+	if err := x.reading(repo.ClassDump); err != nil {
+		return nil, err
+	}
+	if err := j.dump(ctx, x.server, x.repo.NewWriter(j.m, x.to), x.log); err != nil {
+		return nil, err
+	}
+	x.published(j.m)
+	return j.m, nil
+}
+
+func (j *job) dump(ctx context.Context, s *config.Server, w *repo.Writer, log *slog.Logger) error {
 	// A dump keeps VACUUM from cleaning up as long as it runs.
 	limit := time.Duration(s.DumpMaxMinutes) * time.Minute
 	ctx, cancel := context.WithTimeoutCause(ctx, limit, fmt.Errorf("the dump took longer than dump_max_minutes (%d)", s.DumpMaxMinutes))

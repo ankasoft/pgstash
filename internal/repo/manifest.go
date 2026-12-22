@@ -249,5 +249,12 @@ func (m *Manifest) validateChain() error {
 
 func objectName(file string, i int) string { return fmt.Sprintf("%s.age.%05d", file, i+1) }
 
+// IDTime returns the time in a backup ID.
+func IDTime(id string) time.Time {
+	at, _, _ := strings.Cut(id, "-")
+	t, _ := time.Parse("20060102T150405Z", at)
+	return t
+}
+
 // ValidID reports whether s has the form of a backup ID.
 func ValidID(s string) bool { return idRE.MatchString(s) }

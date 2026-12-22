@@ -9,10 +9,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/repo"
+	"github.com/ankasoft/pgstash/internal/retain"
+	"github.com/ankasoft/pgstash/internal/schedule"
 	"github.com/ankasoft/pgstash/internal/store"
 )
 
@@ -27,7 +31,15 @@ type Config struct {
 	SpoolDir   string     `toml:"spool_dir"`
 	Storage    Storage    `toml:"storage"`
 	Encryption Encryption `toml:"encryption"`
+	Notify     Notify     `toml:"notify"`
 	Servers    []Server   `toml:"server"`
+}
+
+// Notify says where problems are reported.
+type Notify struct {
+	TelegramTokenFile string `toml:"telegram_token_file"`
+	TelegramChatID    string `toml:"telegram_chat_id"`
+	WebhookURLFile    string `toml:"webhook_url_file"`
 }
 
 // Storage describes the bucket.
@@ -69,6 +81,26 @@ type Server struct {
 	DumpUser       string   `toml:"dump_user"` // user if empty
 	DumpExclude    []string `toml:"dump_exclude"`
 	DumpMaxMinutes int      `toml:"dump_max_minutes"`
+
+	// Schedule, in the machine's time zone.
+	Every      string `toml:"every"`
+	Night      string `toml:"night"`
+	NightHours int    `toml:"night_hours"`
+	FullDay    string `toml:"full_day"`
+	Dump       string `toml:"dump"`
+	DumpAt     string `toml:"dump_at"`
+
+	// Retention, in days.
+	KeepFull     int `toml:"keep_full"`
+	KeepDaily    int `toml:"keep_daily"`
+	KeepHourly4  int `toml:"keep_hourly4"`
+	KeepFrequent int `toml:"keep_frequent"`
+	KeepDump     int `toml:"keep_dump"`
+
+	// PingURL is requested after every physical backup.
+	PingURL string `toml:"ping_url"`
+
+	schedule schedule.Settings
 }
 
 var (
@@ -168,7 +200,94 @@ func (s *Server) check() error {
 	case s.DockerContainer != "" && s.BinDir != "":
 		return errors.New("bin_dir is only for native installs, not with docker_container")
 	}
+	return s.checkSchedule()
+}
+
+func (s *Server) checkSchedule() (err error) {
+	or(&s.Every, "30m")
+	or(&s.Night, "03:00")
+	or(&s.NightHours, 5)
+	or(&s.FullDay, "sunday")
+	or(&s.Dump, schedule.DumpOff)
+	or(&s.DumpAt, "02:00")
+	or(&s.KeepFull, 40)
+	or(&s.KeepDaily, 28)
+	or(&s.KeepHourly4, 7)
+	or(&s.KeepFrequent, 2)
+	or(&s.KeepDump, 7)
+	t := &s.schedule
+	switch t.Every, _ = time.ParseDuration(s.Every); t.Every {
+	case 15 * time.Minute, 30 * time.Minute, time.Hour:
+	default:
+		return errors.New(`every must be "15m", "30m" or "1h"`)
+	}
+	if t.Night, err = schedule.ParseClock(s.Night); err != nil {
+		return fmt.Errorf("night: %w", err)
+	}
+	if t.DumpAt, err = schedule.ParseClock(s.DumpAt); err != nil {
+		return fmt.Errorf("dump_at: %w", err)
+	}
+	if s.NightHours < 1 || s.NightHours > 24 {
+		return errors.New("night_hours must be between 1 and 24")
+	}
+	t.Window = time.Duration(s.NightHours) * time.Hour
+	day := slices.IndexFunc(weekdays, func(d string) bool { return strings.EqualFold(d, s.FullDay) })
+	if day < 0 {
+		return errors.New(`full_day must be a day such as "sunday"`)
+	}
+	t.FullDay = time.Weekday(day)
+	switch t.Dump = s.Dump; s.Dump {
+	case schedule.DumpOff, schedule.DumpDaily, schedule.DumpWeekly:
+	default:
+		return errors.New(`dump must be "off", "daily" or "weekly"`)
+	}
+	for _, k := range []int{s.KeepFull, s.KeepDaily, s.KeepHourly4, s.KeepFrequent, s.KeepDump} {
+		if k < 1 {
+			return errors.New("backups must be kept for at least one day")
+		}
+	}
+	if s.PingURL != "" && !strings.HasPrefix(s.PingURL, "https://") && !strings.HasPrefix(s.PingURL, "http://") {
+		return errors.New("ping_url must start with https://")
+	}
 	return nil
+}
+
+var weekdays = []string{"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}
+
+// Schedule returns when backups of this server are taken.
+func (s *Server) Schedule() schedule.Settings { return s.schedule }
+
+// Retention returns how long backups are kept.
+func (s *Server) Retention() retain.Policy {
+	const day = 24 * time.Hour
+	return retain.Policy{
+		repo.ClassFull: time.Duration(s.KeepFull) * day, repo.ClassDaily: time.Duration(s.KeepDaily) * day,
+		repo.ClassHourly4: time.Duration(s.KeepHourly4) * day, repo.ClassFrequent: time.Duration(s.KeepFrequent) * day,
+		repo.ClassDump: time.Duration(s.KeepDump) * day,
+	}
+}
+
+// Notifier opens the configured notification channels.
+func (c *Config) Notifier() (*notify.Notifier, error) {
+	n := &notify.Notifier{TelegramChat: c.Notify.TelegramChatID}
+	if f := c.Notify.TelegramTokenFile; f != "" {
+		b, err := readPrivate(f)
+		if err != nil {
+			return nil, fmt.Errorf("notify.telegram_token_file: %w", err)
+		}
+		n.TelegramToken = strings.TrimSpace(string(b))
+		if n.TelegramChat == "" {
+			return nil, errors.New("notify.telegram_chat_id is not set")
+		}
+	}
+	if f := c.Notify.WebhookURLFile; f != "" {
+		b, err := readPrivate(f)
+		if err != nil {
+			return nil, fmt.Errorf("notify.webhook_url_file: %w", err)
+		}
+		n.Webhook = strings.TrimSpace(string(b))
+	}
+	return n, nil
 }
 
 // Server returns the named server.

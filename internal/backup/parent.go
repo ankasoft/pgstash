@@ -45,12 +45,24 @@ func (e *NoParentError) Error() string {
 	return fmt.Sprintf("a %s backup is not possible, a full backup is needed first: %s", e.Class, e.Reason)
 }
 
-// chooseParent picks the newest published backup that a new one can build on.
+// root returns the ID of the full backup that m builds on.
+func root(m *repo.Manifest) string {
+	if len(m.Ancestors) > 0 {
+		return m.Ancestors[0].ID
+	}
+	return m.ID
+}
+
+// chooseParent picks the newest published backup that a new one can build on. A
+// new full backup comes first, even if smaller ones on top of the old one were
+// taken while it was being uploaded.
 func chooseParent(dir, class string, ms []*repo.Manifest, i *pg.Info, server string, now time.Time) (*repo.Manifest, error) {
 	if !i.SummarizeWAL {
 		return nil, errors.New("incremental backups need summarize_wal = on in postgresql.conf; no restart is needed. Then take a full backup")
 	}
 	marks := marked(i.Slots, server)
+	ms = slices.Clone(ms)
+	slices.SortStableFunc(ms, func(a, b *repo.Manifest) int { return strings.Compare(root(a)+a.ID, root(b)+b.ID) })
 	reason := "there is none yet"
 	first := true
 	for _, m := range slices.Backward(ms) {

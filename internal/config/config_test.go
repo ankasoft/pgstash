@@ -3,8 +3,12 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ankasoft/pgstash/internal/repo"
 )
 
 const valid = `spool_dir = "/var/lib/pgstash"
@@ -43,6 +47,11 @@ func TestLoad(t *testing.T) {
 		"option as max_rate": {`name = "prod"`, "name = \"prod\"\nmax_rate = \"--x\""},
 		"unknown compressor": {`name = "prod"`, "name = \"prod\"\ncompression = \"lzma:1\""},
 		"relative spool":     {"/var/lib/pgstash", "spool"},
+		"odd interval":       {`name = "prod"`, "name = \"prod\"\nevery = \"20m\""},
+		"between two ticks":  {`name = "prod"`, "name = \"prod\"\nnight = \"03:10\""},
+		"unknown day":        {`name = "prod"`, "name = \"prod\"\nfull_day = \"pazar\""},
+		"unknown dump time":  {`name = "prod"`, "name = \"prod\"\ndump = \"hourly\""},
+		"negative retention": {`name = "prod"`, "name = \"prod\"\nkeep_full = -1"},
 	} {
 		if _, err := load(t, strings.Replace(valid, change[0], change[1], 1)); err == nil {
 			t.Errorf("%s was accepted", name)
@@ -55,6 +64,29 @@ func TestLoad(t *testing.T) {
 	}
 	if _, err := load(t, valid+"[[server]]\nname = \"prod\"\n"); err == nil {
 		t.Error("a duplicate server was accepted")
+	}
+}
+
+// What the installer puts into place has to work after filling in the blanks.
+func TestExample(t *testing.T) {
+	b, err := os.ReadFile("../../config.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"", "\n# "} {
+		text := string(b)
+		if line != "" { // every setting that is commented out is valid as well
+			text = regexp.MustCompile(`(?m)^# ([a-z_]+ = )`).ReplaceAllString(text, "$1")
+			text = strings.Replace(text, "docker_container =", "# docker_container =", 1) // excludes bin_dir
+			text = regexp.MustCompile(`(?m)^(cpus|memory) = `).ReplaceAllString(text, "# $1 = ")
+		}
+		c, err := load(t, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := c.Servers[0]; s.Schedule().Every != 30*time.Minute || s.Retention()[repo.ClassFull] != 40*24*time.Hour || s.Schedule().Night.Hour != 3 {
+			t.Errorf("unexpected schedule: %+v", s)
+		}
 	}
 }
 

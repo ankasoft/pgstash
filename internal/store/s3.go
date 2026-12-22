@@ -270,7 +270,7 @@ func (s *S3) Stat(ctx context.Context, key string) (Object, error) {
 	if err != nil {
 		return Object{}, notFound(err)
 	}
-	return Object{key, aws.ToInt64(out.ContentLength)}, nil
+	return Object{key, aws.ToInt64(out.ContentLength), aws.ToTime(out.LastModified)}, nil
 }
 
 func (s *S3) List(ctx context.Context, prefix string) ([]Object, error) {
@@ -282,7 +282,7 @@ func (s *S3) List(ctx context.Context, prefix string) ([]Object, error) {
 			return nil, err
 		}
 		for _, o := range page.Contents {
-			out = append(out, Object{aws.ToString(o.Key), aws.ToInt64(o.Size)})
+			out = append(out, Object{aws.ToString(o.Key), aws.ToInt64(o.Size), aws.ToTime(o.LastModified)})
 		}
 	}
 	return out, nil

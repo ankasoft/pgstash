@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/tls"
 	"crypto/x509"
+	"net/http"
 	"sync"
 
 	"golang.org/x/crypto/x509roots/fallback/bundle"
@@ -33,4 +35,11 @@ func withBundledRoots(system *x509.CertPool) *x509.CertPool {
 		}
 	}
 	return pool
+}
+
+// Transport is for other HTTP requests that must work on such a machine.
+func Transport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: systemAndBundledRoots()}
+	return t
 }

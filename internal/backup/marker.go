@@ -25,8 +25,8 @@ import (
 //
 //	pgstash_<hash of the server's name>_<random part of a backup ID>_...
 //
-// It names the new backup and the newest one of each class: 59 bytes at most,
-// and PostgreSQL allows 63.
+// It names the new backup, one that is still being uploaded, and the newest of
+// each class.
 
 func markerPrefix(server string) string {
 	h := sha256.Sum256([]byte(server))
@@ -59,9 +59,9 @@ var errMarker = errors.New("the server was restarted or rolled back during the b
 // rolled back in between, the marker would vouch for a history it doesn't have.
 // Reverting a virtual machine with its memory doesn't restart the server, but it
 // does move its WAL position back.
-func writeMarker(ctx context.Context, t *Target, i *pg.Info, id, endLSN string, published []*repo.Manifest) (map[string]bool, error) {
+func writeMarker(ctx context.Context, t *Target, i *pg.Info, b *repo.Manifest, uploading, published []*repo.Manifest) (map[string]bool, error) {
 	prefix := markerPrefix(t.Server.Name)
-	same := fmt.Sprintf("(extract(epoch from pg_postmaster_start_time())::text = '%s' and pg_current_wal_lsn() >= '%s')", i.StartTime, endLSN)
+	same := fmt.Sprintf("(extract(epoch from pg_postmaster_start_time())::text = '%s' and pg_current_wal_lsn() >= '%s')", i.StartTime, b.Postgres.EndLSN)
 	out, err := t.Conn.SQL(ctx, t.Runner, fmt.Sprintf("select %s;\nselect slot_name from pg_replication_slots where starts_with(slot_name, '%s');", same, prefix))
 	if err != nil {
 		return map[string]bool{}, err
@@ -72,27 +72,40 @@ func writeMarker(ctx context.Context, t *Target, i *pg.Info, id, endLSN string, 
 	}
 	old := f[1:]
 	before := marked(old, t.Server.Name)
-	marks := []string{markOf(id)}
-	for _, m := range newestOfEach(published, before) {
-		marks = append(marks, markOf(m.ID))
-	}
+	marks := chooseMarks(b, uploading, published, before)
 	// If this is interrupted, both slots stay. That is harmless, because both
 	// are true, and the next backup removes them.
 	name := prefix + strings.Join(marks, "_")
 	// Never take the last slot: the next backup needs one to run.
 	room := fmt.Sprintf("(select count(*) from pg_replication_slots) + 2 - %d <= current_setting('max_replication_slots')::int", len(old))
-	var b strings.Builder
-	fmt.Fprintf(&b, "select %s and %s as ok \\gset\n\\if :ok\n", same, room)
-	fmt.Fprintf(&b, "select 'created' from pg_create_physical_replication_slot('%s');\n", name)
+	var q strings.Builder
+	fmt.Fprintf(&q, "select %s and %s as ok \\gset\n\\if :ok\n", same, room)
+	fmt.Fprintf(&q, "select 'created' from pg_create_physical_replication_slot('%s');\n", name)
 	for _, o := range old {
-		fmt.Fprintf(&b, "select pg_drop_replication_slot('%s');\n", o)
+		fmt.Fprintf(&q, "select pg_drop_replication_slot('%s');\n", o)
 	}
-	b.WriteString("\\endif\n")
-	out, err = t.Conn.SQL(ctx, t.Runner, b.String())
+	q.WriteString("\\endif\n")
+	out, err = t.Conn.SQL(ctx, t.Runner, q.String())
 	if err == nil && !strings.Contains(out, "created") {
 		err = errMarker
 	}
 	return before, err
+}
+
+// maxMarks is how many backups fit into a slot name of 63 bytes.
+const maxMarks = 5
+
+// chooseMarks returns the marks of all backups that may become parents, the most
+// useful ones first. The newest frequent one comes last, because the new backup
+// normally takes its place.
+func chooseMarks(b *repo.Manifest, uploading, published []*repo.Manifest, before map[string]bool) []string {
+	marks := []string{markOf(b.ID)}
+	for _, m := range append(slices.Clone(uploading), newestOfEach(published, before)...) {
+		if k := markOf(m.ID); before[k] && !slices.Contains(marks, k) && len(marks) < maxMarks {
+			marks = append(marks, k)
+		}
+	}
+	return marks
 }
 
 // newestOfEach returns the newest marked backup of each class. Older ones are

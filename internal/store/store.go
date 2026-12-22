@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 )
 
 // ErrNotFound is returned when an object does not exist.
@@ -14,6 +15,8 @@ var ErrNotFound = errors.New("object not found")
 type Object struct {
 	Key  string
 	Size int64
+	// Modified is when it was stored, by the clock of the storage service.
+	Modified time.Time
 }
 
 // Store is a flat key/value object store.

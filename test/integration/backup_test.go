@@ -150,11 +150,11 @@ func TestDamagedBackupIsRefused(t *testing.T) {
 	write(key, bad)
 	refused(s.keys[0], "base.tar.zst")
 	write(key, good[:len(good)-1])
-	refused(s.keys[0], "is incomplete")
+	refused(s.keys[0], "can't be restored")
 	if err := st.Delete(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	refused(s.keys[0], "is incomplete")
+	refused(s.keys[0], "can't be restored")
 	write(key, good)
 	if _, err := m.restore(s.keys[0], id); err != nil {
 		t.Fatalf("the repaired backup does not restore: %v", err)

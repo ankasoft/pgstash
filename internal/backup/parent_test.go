@@ -63,6 +63,19 @@ func TestChooseParent(t *testing.T) {
 			t.Errorf("%s: got %+v, %v", class, got, err)
 		}
 	}
+	// A full backup whose upload ended just now, although it began first.
+	during := *h
+	b := during.add(repo.ClassFull, 30*time.Hour, "0/4800028")
+	for _, class := range []string{repo.ClassDaily, repo.ClassHourly4, repo.ClassFrequent} {
+		if got, err := during.choose(class); err != nil || got != b {
+			t.Errorf("%s after a long upload: got %+v, %v", class, got, err)
+		}
+	}
+	os.Remove(parentFile(h.dir, b.ID)) // falls back to the old chain
+	if got, err := during.choose(repo.ClassFrequent); err != nil || got != q {
+		t.Errorf("without the new full backup's file: got %+v, %v", got, err)
+	}
+	h.info.Slots = h.info.Slots[:len(h.info.Slots)-1]
 	if got := newestOfEach(h.ms, marked(h.info.Slots, "prod")); len(got) != 4 || got[0] != f || got[1] != d || got[2] != h4 || got[3] != q {
 		t.Errorf("newest of each class: %v", got)
 	}
