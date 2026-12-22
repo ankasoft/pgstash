@@ -12,7 +12,7 @@
 **pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
 
 > [!IMPORTANT]
-> **There is nothing to install yet.** The design is done, and the backup and restore steps have been tried with PostgreSQL's own tools on small databases. Encryption, uploads and the application itself come next. This page describes the planned first release. Watch the repository to hear when it lands.
+> **Not ready for real data yet.** Full backups and restores work from the command line and are tested against PostgreSQL 17, 18 and 19 with a local S3 service. Incremental backups, scheduling, the installer and the terminal UI are still to come. This page describes the planned first release. Watch the repository to hear when it lands.
 
 <p align="center">
   <img src="assets/tui-preview.svg" alt="Design preview of the status screen: three PostgreSQL servers, their last backups, and storage state" width="88%">
@@ -106,7 +106,7 @@ We tried to break restores before writing the tool. These cases shaped the desig
 
 ## Your backups outlive this tool
 
-Backups use standard formats: PostgreSQL's own backup files, `zstd` and [`age`](https://age-encryption.org). The documentation will explain how to restore them by hand, without pgstash.
+Backups use standard formats: PostgreSQL's own backup files, `zstd` and [`age`](https://age-encryption.org). You can [restore them by hand](docs/format.md#restoring-without-pgstash), without pgstash.
 
 pgstash sends no telemetry.
 
@@ -128,6 +128,24 @@ pgstash sends no telemetry.
 - [ ] A second copy in another location, so one lost account doesn't cost you every backup
 
 Backups are encrypted before upload on every storage type. Protection against deletion depends on the storage: SFTP and FTP have no equivalent of a bucket lock.
+
+## Try the current state
+
+You need Go and Docker. The commands and the storage format can still change.
+
+```sh
+go build -o pgstash ./cmd/pgstash
+./pgstash keygen key.txt                      # prints the public key
+cp config.example.toml config.toml            # then edit it
+./pgstash check --config config.toml
+./pgstash backup production --config config.toml
+./pgstash restore production --config config.toml \
+    --key key.txt --to ./restored --docker-image postgres:18
+```
+
+Run the tests with `go test ./...`. The end-to-end tests start their own PostgreSQL servers in Docker: `go test -tags integration ./test/integration`.
+
+How backups are stored, and how to restore them without pgstash, is described in [docs/format.md](docs/format.md).
 
 ## Contributing
 

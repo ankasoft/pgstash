@@ -1,0 +1,396 @@
+// Command pgstash backs up PostgreSQL to S3 compatible storage.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/ankasoft/pgstash/internal/backup"
+	"github.com/ankasoft/pgstash/internal/config"
+	"github.com/ankasoft/pgstash/internal/crypt"
+	"github.com/ankasoft/pgstash/internal/fsutil"
+	"github.com/ankasoft/pgstash/internal/pg"
+	"github.com/ankasoft/pgstash/internal/repo"
+	"github.com/ankasoft/pgstash/internal/restore"
+)
+
+// version is set at build time.
+var version = "dev"
+
+const defaultConfig = "/etc/pgstash/config.toml"
+
+const usage = `pgstash backs up PostgreSQL to S3 compatible storage.
+
+Usage:
+  pgstash keygen <file>                    create a private key, print its public key
+  pgstash check [server]                   test the configuration, storage and servers
+  pgstash backup <server>                  take a full backup now
+  pgstash list <server>                    list the backups of a server
+  pgstash restore <server> [flags]         restore a backup into a new directory
+  pgstash version
+
+Every command except keygen and version accepts --config (default ` + defaultConfig + `).
+Run "pgstash restore -h" for the restore flags.
+`
+
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func main() {
+	pg.GuardMain()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:])
+	stop()
+	var ue usageError
+	switch {
+	case err == nil, errors.Is(err, flag.ErrHelp):
+	case errors.As(err, &ue):
+		fmt.Fprintf(os.Stderr, "pgstash: %s\n\n%s", ue.msg, usage)
+		os.Exit(2)
+	default:
+		fmt.Fprintln(os.Stderr, "pgstash:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return usageError{"no command given"}
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	cmd, args := args[0], args[1:]
+	switch cmd {
+	case "keygen":
+		return keygen(args)
+	case "check":
+		return check(ctx, args)
+	case "backup":
+		return runBackup(ctx, args, log)
+	case "list":
+		return list(ctx, args)
+	case "restore":
+		return runRestore(ctx, args, log)
+	case "version":
+		fmt.Println("pgstash", version)
+		return nil
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return nil
+	}
+	return usageError{fmt.Sprintf("unknown command %q", cmd)}
+}
+
+// parse accepts flags before and after the positional arguments.
+func parse(fs *flag.FlagSet, args []string, minArgs, maxArgs int) ([]string, error) {
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fs.SetOutput(os.Stdout)
+				fmt.Printf("Flags of pgstash %s:\n", fs.Name())
+				fs.PrintDefaults()
+				return nil, err
+			}
+			return nil, usageError{err.Error()}
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(pos) < minArgs || len(pos) > maxArgs {
+		return nil, usageError{fmt.Sprintf("wrong number of arguments for %s", fs.Name())}
+	}
+	return pos, nil
+}
+
+func keygen(args []string) error {
+	pos, err := parse(flag.NewFlagSet("keygen", flag.ContinueOnError), args, 1, 1)
+	if err != nil {
+		return err
+	}
+	pub, err := crypt.WriteNewKey(pos[0])
+	if err != nil {
+		return err
+	}
+	fmt.Println(pub)
+	fmt.Fprintf(os.Stderr, "\nThe private key is in %s. Without it, nobody can open your backups.\nKeep it off the database server, and store a copy somewhere safe.\nAdd the public key printed above to encryption.public_keys.\n", pos[0])
+	return nil
+}
+
+func runBackup(ctx context.Context, args []string, log *slog.Logger) error {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	cfg := fs.String("config", defaultConfig, "configuration `file`")
+	pos, err := parse(fs, args, 1, 1)
+	if err != nil {
+		return err
+	}
+	c, err := config.Load(*cfg)
+	if err != nil {
+		return err
+	}
+	s, err := c.Server(pos[0])
+	if err != nil {
+		return err
+	}
+	r, err := c.Repo()
+	if err != nil {
+		return err
+	}
+	m, err := backup.Run(ctx, c, s, r, version, log)
+	if err != nil {
+		return err
+	}
+	fmt.Println(m.ID)
+	return nil
+}
+
+func list(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	cfg := fs.String("config", defaultConfig, "configuration `file`")
+	pos, err := parse(fs, args, 1, 1)
+	if err != nil {
+		return err
+	}
+	c, err := config.Load(*cfg)
+	if err != nil {
+		return err
+	}
+	r, err := c.Repo()
+	if err != nil {
+		return err
+	}
+	ms, bad, err := r.List(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	if len(ms) == 0 {
+		fmt.Printf("No backups of %s.\n", pos[0])
+	} else {
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "ID\tRESTORES TO\tCLASS\tPOSTGRES\tSTORED\tRESTORED")
+		for _, m := range ms {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.EndedAt.Local().Format("2006-01-02 15:04:05"), m.Class, m.Postgres.Version, fsutil.Size(m.StoredBytes()), fsutil.Size(m.Postgres.RestoredBytes))
+		}
+		w.Flush()
+	}
+	for _, b := range bad {
+		fmt.Fprintf(os.Stderr, "warning: skipped %s: %v\n", b.Key, b.Err)
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%d backup(s) can't be used", len(bad))
+	}
+	return nil
+}
+
+func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	cfg := fs.String("config", defaultConfig, "configuration `file`; only its [storage] section is needed")
+	to := fs.String("to", "", "new `directory` for the restored data (required)")
+	key := fs.String("key", "", "private key `file` (required)")
+	id := fs.String("backup", "latest", "backup `ID`, or latest")
+	image := fs.String("docker-image", "", "use the PostgreSQL programs of this Docker `image`")
+	bin := fs.String("bin-dir", "", "use the PostgreSQL programs in this `directory`")
+	minFree := fs.Float64("min-free-gb", 5, "free disk space to leave, in `GB`")
+	pos, err := parse(fs, args, 1, 1)
+	if err != nil {
+		return err
+	}
+	if *to == "" || *key == "" {
+		return usageError{"restore needs --to and --key"}
+	}
+	if *image != "" && *bin != "" {
+		return usageError{"use either --docker-image or --bin-dir"}
+	}
+	c, err := config.Load(*cfg)
+	if err != nil {
+		return err
+	}
+	r, err := c.Repo()
+	if err != nil {
+		return err
+	}
+	ids, err := crypt.LoadIdentities(*key)
+	if err != nil {
+		return err
+	}
+	ms, bad, err := r.List(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	for _, b := range bad {
+		log.Warn("skipped a damaged backup", "key", b.Key, "error", b.Err)
+	}
+	m, err := pick(ms, *id)
+	if err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(*to)
+	if err != nil {
+		return err
+	}
+	var runner pg.Runner = &pg.Native{BinDir: *bin}
+	if *image != "" {
+		runner = &pg.Docker{Image: *image, Scope: "restore:" + abs}
+	}
+	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major()); err != nil {
+		return err
+	}
+	start := time.Now()
+	res, err := restore.Run(ctx, r, m, restore.Options{Target: abs, Identities: ids, Runner: runner, MinFree: int64(*minFree * (1 << 30))}, log)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Restored %s from %s in %s.\n", m.ID, m.Server, time.Since(start).Round(time.Second))
+	fmt.Printf("Read %d rows in %d tables of %d databases without errors.\n\n", res.Report.Rows, res.Report.Relations, res.Report.Databases)
+	for _, w := range res.Report.Warnings {
+		fmt.Printf("PostgreSQL warned:\n%s\n\n", w)
+	}
+	fmt.Printf("Data directory:  %s\n", res.Dir)
+	if len(res.Files) > 0 {
+		fmt.Printf("Set aside:       %s\n", strings.Join(res.Files, ", "))
+	}
+	fmt.Printf("Start it with:   %s\n", res.StartCmd)
+	fmt.Println("It then accepts connections only through a socket in /tmp. Review the original\nconfiguration before you let it replace a live server.")
+	return nil
+}
+
+func pick(ms []*repo.Manifest, id string) (*repo.Manifest, error) {
+	if len(ms) == 0 {
+		return nil, errors.New("there are no backups of this server")
+	}
+	if id == "latest" {
+		return ms[len(ms)-1], nil
+	}
+	for _, m := range ms {
+		if m.ID == id {
+			return m, nil
+		}
+	}
+	return nil, fmt.Errorf("no backup with ID %s", id)
+}
+
+func check(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	cfg := fs.String("config", defaultConfig, "configuration `file`")
+	pos, err := parse(fs, args, 0, 1)
+	if err != nil {
+		return err
+	}
+	c, err := config.Load(*cfg)
+	if err != nil {
+		return err
+	}
+	failed := 0
+	report := func(what string, err error, note string) {
+		if err != nil {
+			failed++
+			fmt.Printf("FAIL  %s: %v\n", what, err)
+			return
+		}
+		fmt.Printf("ok    %s%s\n", what, note)
+	}
+	_, err = crypt.ParseRecipients(c.Encryption.PublicKeys)
+	note := ""
+	if len(c.Encryption.PublicKeys) == 1 {
+		note = " (only one key; add a recovery key in case you lose it)"
+	}
+	report("encryption keys", err, note)
+	if c.Storage.MaxAttempts == 0 {
+		c.Storage.MaxAttempts = 3 // answer quickly here
+	}
+	r, err := c.Repo()
+	if err == nil {
+		note, err = checkStorage(ctx, r)
+	}
+	report("storage", err, note)
+	for i := range c.Servers {
+		s := &c.Servers[i]
+		if len(pos) == 1 && s.Name != pos[0] {
+			continue
+		}
+		note, err := checkServer(ctx, c, s)
+		report("server "+s.Name, err, note)
+	}
+	if len(pos) == 1 {
+		if _, err := c.Server(pos[0]); err != nil {
+			return err
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d check(s) failed", failed)
+	}
+	return nil
+}
+
+func checkServer(ctx context.Context, c *config.Config, s *config.Server) (string, error) {
+	t, err := backup.NewTarget(ctx, c, s)
+	if err != nil {
+		return "", err
+	}
+	i, err := pg.Probe(ctx, t.Runner, t.Conn)
+	if err != nil {
+		return "", err
+	}
+	if err := i.Supported(); err != nil {
+		return "", err
+	}
+	note := " (PostgreSQL " + i.Version
+	if !i.DataChecksums {
+		note += ", page checksums are off: damage in the live data can go unnoticed"
+	}
+	if i.UnloggedTables > 0 {
+		note += fmt.Sprintf(", %d unlogged table(s) in %s: their content is not backed up", i.UnloggedTables, s.Database)
+	}
+	return note + ")", nil
+}
+
+func checkStorage(ctx context.Context, r *repo.Repo) (string, error) {
+	key := r.Prefix + "check/" + repo.NewID(time.Now())
+	const text = "pgstash storage check\n"
+	w, err := r.Store.Create(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	if _, err = w.Write([]byte(text)); err == nil {
+		err = w.Commit()
+	}
+	if err != nil {
+		w.Abort()
+		return "", err
+	}
+	rc, err := r.Store.Open(ctx, key, 0)
+	if err != nil {
+		return "", err
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		return "", err
+	}
+	if string(got) != text {
+		return "", errors.New("the test object came back changed")
+	}
+	if _, err := r.Store.List(ctx, r.Prefix+"check/"); err != nil {
+		return "", err
+	}
+	if err := r.Store.Delete(ctx, key); err != nil {
+		return fmt.Sprintf(" (could not delete the test object %s: %v)", key, err), nil
+	}
+	return "", nil
+}

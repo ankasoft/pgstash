@@ -1,0 +1,12 @@
+/pgstash
+/dist/
+/bin/
+*.test
+*.out
+
+# Never commit keys, credentials or local configuration.
+*.key
+*.age
+*.pgpass
+.env
+/config.toml

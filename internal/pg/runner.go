@@ -1,0 +1,139 @@
+// Package pg runs PostgreSQL's own programs, either from a native install or
+// in a short-lived container.
+package pg
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// Mount makes a host directory or file available to a tool, at the same path.
+type Mount struct {
+	Path     string
+	ReadOnly bool
+}
+
+// Tool is one invocation of a PostgreSQL program.
+type Tool struct {
+	Name   string
+	Args   []string
+	Env    []string // never put secrets here
+	Mounts []Mount
+	Stdin  io.Reader
+	Stdout io.Writer
+}
+
+// ServerOptions describes a restored data directory to start.
+type ServerOptions struct {
+	DataDir    string
+	ConfigFile string
+	HBAFile    string
+	IdentFile  string
+	Superuser  string
+	Owner      Owner
+}
+
+// Owner is the account that owns a restored data directory. PostgreSQL refuses
+// to run as root.
+type Owner struct{ UID, GID int }
+
+// Instance is a running, isolated PostgreSQL server.
+type Instance interface {
+	// SQL runs a psql script and returns its output and any warnings.
+	SQL(ctx context.Context, database, script string) (out, warnings string, err error)
+	// Stop shuts the server down cleanly. Kill is safe to call afterwards.
+	Stop(ctx context.Context) error
+	Kill()
+}
+
+// Runner runs PostgreSQL programs of one version.
+type Runner interface {
+	Run(ctx context.Context, t Tool) error
+	// Reap stops programs left behind by an earlier pgstash that was killed.
+	Reap(ctx context.Context) error
+	// Start starts a server on a restored data directory, without network.
+	Start(ctx context.Context, o ServerOptions) (Instance, error)
+	// DefaultOwner is the account PostgreSQL normally runs as.
+	DefaultOwner(ctx context.Context) (Owner, error)
+}
+
+// tail keeps the last part of a program's error output.
+type tail struct{ b []byte }
+
+const tailSize = 8 << 10
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > tailSize {
+		t.b = append(t.b[:0:0], t.b[len(t.b)-tailSize:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tail) String() string { return strings.TrimSpace(string(t.b)) }
+
+func toolError(ctx context.Context, name string, err error, stderr string) error {
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return fmt.Errorf("%s was stopped: %w", name, cause)
+	}
+	if stderr != "" {
+		return fmt.Errorf("%s failed: %w\n%s", name, err, stderr)
+	}
+	return fmt.Errorf("%s failed: %w", name, err)
+}
+
+// output runs a helper command and returns its trimmed standard output.
+func output(ctx context.Context, name string, args ...string) (string, error) {
+	var out bytes.Buffer
+	var errs tail
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	cmd.WaitDelay = 10 * time.Second
+	err := cmd.Run()
+	return strings.TrimSpace(out.String()), toolError(ctx, name+" "+args[0], err, errs.String())
+}
+
+var psqlArgs = []string{"-X", "-A", "-t", "-q", "-w", "-v", "ON_ERROR_STOP=1"}
+
+func serverArgs(o ServerOptions, socketDir string) []string {
+	args := []string{"-D", o.DataDir}
+	// Command line settings win over every file in the backup.
+	for _, kv := range [][2]string{
+		{"config_file", o.ConfigFile},
+		{"data_directory", o.DataDir},
+		{"hba_file", o.HBAFile},
+		{"ident_file", o.IdentFile},
+		{"external_pid_file", ""},
+		{"listen_addresses", ""},
+		{"unix_socket_directories", socketDir},
+		{"port", "5432"},
+	} {
+		args = append(args, "-c", kv[0]+"="+kv[1])
+	}
+	return args
+}
+
+// waitReady polls until the server accepts connections or exits.
+func waitReady(ctx context.Context, exited <-chan struct{}, ping func() error, log func() string) error {
+	for {
+		if ping() == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-exited:
+			return errors.New("the restored server did not start:\n" + log())
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}

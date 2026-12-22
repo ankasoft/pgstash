@@ -1,0 +1,39 @@
+// Package store defines the object storage that backups are kept in.
+package store
+
+import (
+	"context"
+	"errors"
+	"io"
+)
+
+// ErrNotFound is returned when an object does not exist.
+var ErrNotFound = errors.New("object not found")
+
+// Object describes a stored object.
+type Object struct {
+	Key  string
+	Size int64
+}
+
+// Store is a flat key/value object store.
+type Store interface {
+	// Create starts writing a new object.
+	Create(ctx context.Context, key string) (Writer, error)
+	// Open reads an object starting at the given byte offset.
+	Open(ctx context.Context, key string, offset int64) (io.ReadCloser, error)
+	// Stat returns the size of an object.
+	Stat(ctx context.Context, key string) (Object, error)
+	// List returns all objects whose key starts with prefix.
+	List(ctx context.Context, prefix string) ([]Object, error)
+	// Delete removes an object.
+	Delete(ctx context.Context, key string) error
+}
+
+// Writer writes one object. The object becomes visible only after Commit
+// succeeds. Abort discards it; calling Abort after Commit does nothing.
+type Writer interface {
+	io.Writer
+	Commit() error
+	Abort() error
+}

@@ -1,0 +1,45 @@
+# pgstash configuration. Copy to /etc/pgstash/config.toml and adjust.
+
+# Backups are written here before they are uploaded, unencrypted. Only the
+# account that runs pgstash can read the directory.
+spool_dir = "/var/lib/pgstash"
+
+[storage]
+# Cloudflare R2. For AWS S3, leave out endpoint and set region instead.
+endpoint = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
+bucket = "my-backups"
+# prefix = "company"          # optional folder inside the bucket
+# path_style = true           # needed by some self-hosted services
+access_key_id = "..."
+secret_access_key_file = "/etc/pgstash/secret-access-key" # chmod 600
+
+[encryption]
+# Create the keys with "pgstash keygen" on another computer. Every backup can be
+# opened with either private key. Keep them off this server.
+public_keys = [
+  "age1...", # normal use
+  "age1...", # recovery key, stored somewhere else
+]
+
+# One section per PostgreSQL server on this machine. It needs a user with the
+# REPLICATION attribute and a matching pg_hba.conf line:
+#
+#   create role pgstash login replication password '...';
+#   host  replication  pgstash  127.0.0.1/32  scram-sha-256
+[[server]]
+name = "production"
+docker_container = "postgres" # leave out for a native install
+# bin_dir = "/usr/lib/postgresql/18/bin" # native only, if not in PATH
+user = "pgstash"
+password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
+# host = "127.0.0.1"
+# port = 5432
+# database = "postgres"       # any database the user can connect to
+
+# Limits. They apply to the backup programs, not to PostgreSQL itself.
+# cpus = 1                    # Docker only
+# memory = "512m"             # Docker only
+# max_rate = "100M"           # read at most this much per second
+# checkpoint = "spread"       # "fast" starts sooner but writes more at once
+# compression = "zstd:1"
+# min_free_gb = 5             # stop rather than fill the disk
