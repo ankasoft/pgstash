@@ -68,6 +68,8 @@ func TestRestoreWithDocker(t *testing.T) {
 	t.Parallel()
 	s := newServer(t, "postgres:18", 1)
 	s.backup()
+	s.sql("update pgbench_accounts set abalance = 7 where aid % 10 = 0")
+	s.backupClass("daily")
 	to := filepath.Join(s.dir, "restored")
 	out := s.pgstash("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", to, "--docker-image", "postgres:18", "--min-free-gb", "0.5")
 	if !strings.Contains(out, "without errors") {
@@ -328,8 +330,16 @@ func TestNativeBackup(t *testing.T) {
 	if !repo.ValidID(id) {
 		t.Fatalf("got %q", id)
 	}
-	if _, err := s.newMachine("postgres").restore(s.keys[0], id); err != nil {
+	s.sql("update pgbench_accounts set abalance = 7 where aid % 10 = 0")
+	if id, err = run("backup --class frequent " + s.name); err != nil {
 		t.Fatal(err)
+	}
+	m := s.newMachine("postgres")
+	if _, err := m.restore(s.keys[0], id); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := m.query(checksum), s.sql(checksum); got != want {
+		t.Errorf("restored %s, want %s", got, want)
 	}
 
 	// Stopping or killing pgstash must also stop both pg_basebackup processes.

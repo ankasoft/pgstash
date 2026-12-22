@@ -60,6 +60,9 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 #
 # It also needs a pg_hba.conf line for normal connections and a line in
 # password_file. With row-level security, add the BYPASSRLS attribute.
+# Before PostgreSQL 19, large objects can only be dumped by their owner or a
+# superuser. A dump fails if it can't read some data. Only logical replication
+# subscriptions are left out, with a warning, unless the user is a superuser.
 # dump_user = "pgstash_dump"  # the same as user if not set
 # dump_exclude = ["scratch"]  # databases to leave out
 # dump_max_minutes = 180      # a running dump holds back VACUUM
