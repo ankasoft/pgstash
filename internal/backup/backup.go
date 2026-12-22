@@ -211,7 +211,7 @@ func (x *Session) begin(ctx context.Context, class string) (*job, error) {
 
 // reading notes that the server is about to do real work.
 func (x *Session) reading(class string) error {
-	return x.State.Change(func() { x.State.Read[class] = time.Now() })
+	return x.State.Started(class, time.Now())
 }
 
 func (x *Session) published(m *repo.Manifest) {
@@ -296,6 +296,9 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	}
 	if err := x.reading(class); err != nil {
 		return nil, err
+	}
+	if info.UnloggedTables > 0 {
+		x.log.Warn("unlogged tables are restored empty. PostgreSQL does not include them in physical backups", "database", s.Database, "tables", info.UnloggedTables)
 	}
 	x.log.Info("reading from PostgreSQL", "server", s.Name, "version", info.Version, "class", class, "id", m.ID)
 	if err := baseBackup(ctx, j.t, u.work, parentManifest); err != nil {

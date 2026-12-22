@@ -59,25 +59,26 @@ func (n *Notifier) Send(ctx context.Context, m Message) error {
 		if r := []rune(text); len(r) > 3500 { // Telegram refuses more than 4096
 			text = string(r[:3500]) + "..."
 		}
-		err := post(ctx, api+"/bot"+n.TelegramToken+"/sendMessage", map[string]any{"chat_id": n.TelegramChat, "text": text})
+		err := post(ctx, api+"/bot"+n.TelegramToken+"/sendMessage", true, map[string]any{"chat_id": n.TelegramChat, "text": text})
 		if err != nil {
-			errs = append(errs, fmt.Errorf("Telegram: %w", err))
+			// Telegram's answer helps, for example "chat not found".
+			errs = append(errs, errors.New("Telegram: "+strings.ReplaceAll(err.Error(), n.TelegramToken, "...")))
 		}
 	}
 	if n.Webhook != "" {
-		if err := post(ctx, n.Webhook, m); err != nil {
+		if err := post(ctx, n.Webhook, false, m); err != nil {
 			errs = append(errs, fmt.Errorf("webhook: %w", err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func post(ctx context.Context, url string, body any) error {
+func post(ctx context.Context, url string, detail bool, body any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	return retry(ctx, func() (*http.Request, error) {
+	return retry(ctx, detail, func() (*http.Request, error) {
 		r, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 		if err == nil {
 			r.Header.Set("Content-Type", "application/json")
@@ -89,10 +90,10 @@ func post(ctx context.Context, url string, body any) error {
 // Ping tells a monitoring service that a backup arrived. The service raises the
 // alarm when pings stop, which also works when this machine is down.
 func Ping(ctx context.Context, url string) error {
-	return retry(ctx, func() (*http.Request, error) { return http.NewRequestWithContext(ctx, http.MethodGet, url, nil) })
+	return retry(ctx, false, func() (*http.Request, error) { return http.NewRequestWithContext(ctx, http.MethodGet, url, nil) })
 }
 
-func retry(ctx context.Context, request func() (*http.Request, error)) (err error) {
+func retry(ctx context.Context, detail bool, request func() (*http.Request, error)) (err error) {
 	for i := range 3 {
 		if i > 0 {
 			select {
@@ -102,15 +103,16 @@ func retry(ctx context.Context, request func() (*http.Request, error)) (err erro
 			}
 		}
 		var again bool
-		if again, err = do(request); !again {
+		if again, err = do(request, detail); !again {
 			return err
 		}
 	}
 	return err
 }
 
-// do never returns the address: it contains the secret.
-func do(request func() (*http.Request, error)) (again bool, err error) {
+// do never returns the address: it contains the secret. The answer may repeat it,
+// so it is only included if the caller asks for detail.
+func do(request func() (*http.Request, error), detail bool) (again bool, err error) {
 	r, err := request()
 	if err != nil {
 		return false, errors.New("the address is not valid")
@@ -125,9 +127,12 @@ func do(request func() (*http.Request, error)) (again bool, err error) {
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-	if resp.StatusCode >= 300 {
-		return resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
-			fmt.Errorf("answered %s: %s", resp.Status, strings.TrimSpace(string(b)))
+	if resp.StatusCode < 300 {
+		return false, nil
 	}
-	return false, nil
+	err = fmt.Errorf("answered with status %d", resp.StatusCode)
+	if detail {
+		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(b)))
+	}
+	return resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests, err
 }

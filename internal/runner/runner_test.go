@@ -34,6 +34,8 @@ type world struct {
 	stopAt   int // stop after so many ticks of waiting
 	cancel   context.CancelFunc
 	sendFail bool
+	last     *state.State
+	waited   int
 }
 
 type fake struct {
@@ -58,7 +60,7 @@ func (f *fake) Learn(context.Context) error {
 
 func (f *fake) Read(ctx context.Context, class string) (func(context.Context) error, error) {
 	at := f.w.now
-	f.st.Change(func() { f.st.Read[class] = at })
+	f.st.Started(class, at)
 	if err := f.w.do(class); err != nil {
 		return nil, err
 	}
@@ -71,7 +73,7 @@ func (f *fake) Read(ctx context.Context, class string) (func(context.Context) er
 }
 
 func (f *fake) Dump(context.Context) error {
-	f.st.Change(func() { f.st.Read[repo.ClassDump] = f.w.now })
+	f.st.Started(repo.ClassDump, f.w.now)
 	if err := f.w.do("dump"); err != nil {
 		return err
 	}
@@ -119,22 +121,28 @@ name = "prod"
 	w.r = &Runner{cfg: c, log: slog.New(slog.DiscardHandler), notify: w, now: func() time.Time { return w.now }}
 	w.r.open = func(*config.Server) (session, *state.State, error) {
 		st = state.Load(dir)
+		w.last = st
 		return &fake{w, st}, st, nil
 	}
 	w.r.ping = func(context.Context, string) error { return w.do("ping") }
-	waited := 0
+	var last <-chan error
 	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
-		if waited++; w.cancel != nil && waited == w.stopAt {
+		if done != last { // the fake upload has ended already, only its time has not come
+			if _, ok := <-done; !ok {
+				return nil, true // nothing is left to do
+			}
+			last = done
+		}
+		if w.waited++; w.cancel != nil && w.waited == w.stopAt {
 			w.cancel()
-			<-done
 			return ctx.Err(), true
 		}
-		if waited%(w.uploads+1) != 0 {
+		if w.waited%(w.uploads+1) != 0 {
 			w.now = until
 			return nil, false
 		}
-		waited = 0
-		err := <-done
+		w.waited = 0
+		var err error
 		if w.fail != nil {
 			err = w.fail("upload")
 		}
@@ -146,6 +154,8 @@ name = "prod"
 	}
 	return w
 }
+
+func (w *world) st() *state.State { return w.last }
 
 func (w *world) run() error { return w.r.Run(w.t.Context()) }
 
@@ -235,17 +245,116 @@ func TestMissingParentIsReportedAtOnce(t *testing.T) {
 	w := newWorld(t, "")
 	w.run()
 	w.fail = func(string) error {
+		w.st().Change(func() { w.st().NeedsFull = "rolled back" })
 		return &backup.NoParentError{Class: repo.ClassFrequent, Reason: "the server was rolled back"}
 	}
 	w.now = w.now.Add(30 * time.Minute)
 	w.sendFail = true
 	w.run()
+	w.r.server(t.Context(), &w.r.cfg.Servers[0]) // no backup is possible any more
 	w.sendFail = false
 	w.now = w.now.Add(15 * time.Minute)
-	w.run() // tries again, because nobody has heard of it
+	w.fail = func(what string) error { t.Errorf("tried %s", what); return nil }
+	w.run() // tries to send it again, because nobody has heard of it
+	w.run()
 	if len(w.said) != 1 || !strings.Contains(w.said[0], "pgstash backup prod") || !strings.Contains(w.said[0], "rolled back") {
 		t.Errorf("said %q", w.said)
 	}
+}
+
+// A restart of the machine must not use up the one try per night, but something
+// that brings the machine down each time must not be repeated all night either.
+func TestInterrupted(t *testing.T) {
+	w := newWorld(t, "")
+	for i := range 2 {
+		ctx, cancel := context.WithCancel(t.Context())
+		w.cancel, w.stopAt, w.uploads = cancel, w.waited+1, 9
+		if err := w.r.Run(ctx); (err != nil) != (i > 0) {
+			t.Error(err)
+		}
+		if len(w.said) != i {
+			t.Errorf("said %q", w.said)
+		}
+		w.now = w.now.Add(15 * time.Minute)
+	}
+	if !slices.Contains(w.log, "11 03:15 full") {
+		t.Errorf("no second try: %q", w.log)
+	}
+	w.log, w.uploads, w.waited = nil, 0, 0
+	w.run()
+	w.expect("after two interruptions")
+	w.now = w.now.Add(24 * time.Hour)
+	w.run()
+	w.expect("next night", "12 03:30 full", "12 03:30 prune", "12 03:30 full published")
+}
+
+func TestOneFullUploadAtATime(t *testing.T) {
+	w := newWorld(t, "")
+	w.run()
+	w.now, w.uploads, w.log = time.Date(2026, 1, 18, 3, 0, 0, 0, time.Local), 200, nil // more than two days
+	if err := w.run(); err != nil {
+		t.Fatal(err)
+	}
+	full, daily := 0, 0
+	for _, l := range w.log {
+		if strings.HasSuffix(l, " full") {
+			full++
+		}
+		if strings.HasSuffix(l, " daily") {
+			daily++
+		}
+	}
+	if full != 1 || daily != 3 {
+		t.Errorf("%d full and %d daily backups: %q", full, daily, w.log)
+	}
+}
+
+// The timer can't start a second pgstash while one server's full backup is being
+// uploaded, so the first one has to take care of all of them.
+func TestOtherServersGoOnDuringAnUpload(t *testing.T) {
+	w := newWorld(t, "[[server]]\nname = \"other\"\n")
+	start, base := time.Now(), w.now
+	const speed = 9000 // 15 minutes take 100 ms
+	r := &Runner{cfg: w.r.cfg, log: w.r.log, notify: &notify.Notifier{}, ping: w.r.ping}
+	r.now = func() time.Time { return base.Add(time.Since(start) * speed) }
+	r.sleep = func(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
+		return sleep(ctx, time.Now().Add(until.Sub(r.now())/speed+time.Millisecond), done)
+	}
+	var mu sync.Mutex
+	taken := map[string]int{}
+	r.open = func(s *config.Server) (session, *state.State, error) {
+		dir := backup.Dir(r.cfg, s)
+		os.MkdirAll(dir, 0o700)
+		st := state.Load(dir)
+		x := &quick{fake: fake{st: st}}
+		x.read = func(class string) error {
+			mu.Lock()
+			taken[s.Name+" "+class]++
+			mu.Unlock()
+			if s.Name == "prod" && class == repo.ClassFull {
+				time.Sleep(450 * time.Millisecond)
+			}
+			return st.Add(&repo.Manifest{Class: class, StartedAt: r.now()})
+		}
+		return x, st, nil
+	}
+	if err := r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if taken["prod full"] != 1 || taken["other full"] != 1 || taken["other frequent"]+taken["other hourly4"] < 1 {
+		t.Errorf("got %v", taken)
+	}
+}
+
+type quick struct {
+	fake
+	read func(class string) error
+}
+
+func (q *quick) Learn(context.Context) error { return q.st.Rebuild(nil) }
+func (q *quick) Prune(context.Context) error { return nil }
+func (q *quick) Read(_ context.Context, class string) (func(context.Context) error, error) {
+	return func(context.Context) error { return q.read(class) }, nil
 }
 
 func TestStoppedIsNotAFailure(t *testing.T) {

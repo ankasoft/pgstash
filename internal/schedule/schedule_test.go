@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -101,5 +102,32 @@ func TestDumpDue(t *testing.T) {
 	s.Dump = DumpOff
 	if s.DumpDue(now, History{}) {
 		t.Error("dumps are off")
+	}
+}
+
+// The clocks skip 02:00 to 03:00 on this day.
+func TestSkippedHour(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip(err)
+	}
+	s := settings()
+	s.Night, s.DumpAt = Clock{2, 30}, Clock{2, 0}
+	h := History{Published: map[string]time.Time{repo.ClassFull: time.Date(2026, 3, 1, 2, 30, 0, 0, loc)}, Read: map[string]time.Time{}}
+	var full, dump []string
+	for now := time.Date(2026, 3, 8, 0, 0, 0, 0, loc); now.Day() == 8; now = now.Add(Tick) {
+		if c := s.Physical(now, h); c != "" {
+			h.Published[c], h.Read[c] = now, now
+			if c == repo.ClassFull {
+				full = append(full, now.Format("15:04"))
+			}
+		}
+		if s.DumpDue(now, h) {
+			h.Published[repo.ClassDump] = now
+			dump = append(dump, now.Format("15:04"))
+		}
+	}
+	if strings.Join(full, " ") != "03:00" || strings.Join(dump, " ") != "00:00 03:00" {
+		t.Errorf("full at %v, dumps at %v", full, dump)
 	}
 }

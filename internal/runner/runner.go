@@ -122,18 +122,52 @@ func sleep(ctx context.Context, until time.Time, done <-chan error) (error, bool
 	return nil, false
 }
 
-// Run does everything that is due now. It goes on while a full backup is being
-// uploaded, so that smaller ones don't have to wait for it.
+// crowd counts the servers that are being worked on.
+type crowd struct {
+	mu    sync.Mutex
+	busy  int
+	empty chan error // closed when nothing is left to do
+}
+
+func (c *crowd) leave() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.busy--; c.busy == 0 {
+		close(c.empty)
+	}
+}
+
+// join returns false if everyone has left.
+func (c *crowd) join() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.busy == 0 {
+		return false
+	}
+	c.busy++
+	return true
+}
+
+// Run does everything that is due now. It goes on while a full backup of any
+// server is being uploaded: the timer doesn't start a second pgstash, and smaller
+// backups must not wait for it.
 func (r *Runner) Run(ctx context.Context) error {
 	errs := make([]error, len(r.cfg.Servers))
+	all := &crowd{busy: len(errs), empty: make(chan error)}
 	var wg sync.WaitGroup
 	for i := range r.cfg.Servers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			s := &r.cfg.Servers[i]
-			if err := r.server(ctx, s); err != nil {
-				errs[i] = fmt.Errorf("%s: %w", s.Name, err)
+			for {
+				if err := r.server(ctx, s); err != nil {
+					errs[i] = fmt.Errorf("%s: %w", s.Name, err) // the last one is enough
+				}
+				all.leave()
+				if _, over := r.sleep(ctx, schedule.NextTick(r.now()), all.empty); over || !all.join() {
+					return
+				}
 			}
 		}()
 	}
@@ -152,6 +186,7 @@ func (r *Runner) server(ctx context.Context, s *config.Server) error {
 	}
 	defer x.Close()
 	w := &work{Runner: r, server: s, x: x, state: st}
+	w.catchUp(ctx)
 	if !st.Known {
 		if err := w.note(ctx, kindStorage, x.Learn(ctx)); err != nil {
 			return err
@@ -172,6 +207,21 @@ type work struct {
 	errs   []error
 }
 
+// catchUp deals with what the last run left undone.
+func (w *work) catchUp(ctx context.Context) {
+	for kind, text := range w.state.AllUntold() {
+		if w.tell(ctx, "problem", text) {
+			w.state.Alerted(kind, w.now())
+		}
+	}
+	for _, class := range w.state.Interrupted() {
+		// Full backups and dumps are tried once per night. This one doesn't
+		// count, unless it keeps happening.
+		w.state.TryAgain(class, kindOf(class))
+		w.finish(ctx, class, errors.New("it was interrupted, for example by a restart of this machine"))
+	}
+}
+
 func (w *work) loop(ctx context.Context) {
 	defer func() {
 		if w.upload != nil { // it ends soon, because ctx has ended
@@ -179,8 +229,11 @@ func (w *work) loop(ctx context.Context) {
 		}
 	}()
 	for ctx.Err() == nil {
-		busy := false
-		if class := w.server.Schedule().Physical(w.now(), w.state.History()); class != "" {
+		busy, h := false, w.state.History()
+		if w.upload != nil {
+			h.Read[repo.ClassFull] = w.now() // one at a time, even if it takes days
+		}
+		if class := w.server.Schedule().Physical(w.now(), h); class != "" {
 			busy = true
 			w.physical(ctx, class)
 		}
@@ -227,6 +280,9 @@ func (w *work) physical(ctx context.Context, class string) {
 
 // finish records how a backup went.
 func (w *work) finish(ctx context.Context, class string, err error) {
+	if err == nil || ctx.Err() == nil {
+		w.state.Ended(class)
+	}
 	w.fail(w.note(ctx, kindOf(class), err))
 	if err == nil && class != repo.ClassDump && w.server.PingURL != "" {
 		if err := w.ping(ctx, w.server.PingURL); err != nil {
@@ -266,8 +322,12 @@ func (w *work) note(ctx context.Context, kind string, err error) error {
 	case kind == kindIncremental:
 		threshold = 2 // the next one is minutes away
 	}
-	if w.state.Failed(kind, w.now(), err, threshold) && w.tell(ctx, "problem", text) {
-		w.state.Alerted(kind, w.now())
+	if w.state.Failed(kind, w.now(), err, threshold) {
+		if w.tell(ctx, "problem", text) {
+			w.state.Alerted(kind, w.now())
+		} else if len(w.notify.Channels()) > 0 {
+			w.state.Untold(kind, text)
+		}
 	}
 	return fmt.Errorf("%s: %w", kind, err)
 }
@@ -299,6 +359,7 @@ func Backup(ctx context.Context, c *config.Config, s *config.Server, class, vers
 		return nil, err
 	}
 	m, err := x.Take(ctx, class)
+	x.State.Ended(class)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +393,21 @@ func Status(c *config.Config, s *config.Server, now time.Time) Report {
 		add("there is no backup yet")
 	case now.Sub(last) > 2*every+schedule.Tick:
 		add("the last backup is from %s", last.Local().Format("2006-01-02 15:04"))
+	case last.Sub(now) > time.Hour:
+		add("the last backup is from the future (%s). Check the clock of this machine", last.Local().Format("2006-01-02 15:04"))
+	}
+	late := func(class, what string, limit time.Duration) {
+		if at := st.Published[class].StartedAt; !at.IsZero() && now.Sub(at) > limit {
+			add("the last %s is from %s", what, at.Local().Format("2006-01-02 15:04"))
+		}
+	}
+	const day = 24 * time.Hour
+	late(repo.ClassFull, "full backup", 8*day)
+	switch s.Dump {
+	case schedule.DumpDaily:
+		late(repo.ClassDump, "dump", 2*day)
+	case schedule.DumpWeekly:
+		late(repo.ClassDump, "dump", 8*day)
 	}
 	if st.NeedsFull != "" {
 		add("incremental backups need a new full backup: %s", st.NeedsFull)

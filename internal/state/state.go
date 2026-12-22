@@ -4,8 +4,10 @@ package state
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,13 +32,15 @@ type Problem struct {
 	Last    time.Time `json:"last"`
 	Count   int       `json:"count"`
 	Message string    `json:"message"`
-	Alerted time.Time `json:"alerted"` // zero if nobody was told yet
+	Alerted time.Time `json:"alerted"`          // zero if nobody was told yet
+	Untold  string    `json:"untold,omitempty"` // a message that could not be sent
 }
 
 // State is safe for concurrent use through its methods.
 type State struct {
 	Published map[string]Backup    `json:"published"`
 	Read      map[string]time.Time `json:"read"`
+	Running   map[string]time.Time `json:"running,omitempty"`    // backups without a result yet
 	NeedsFull string               `json:"needs_full,omitempty"` // the reason
 	Problems  map[string]*Problem  `json:"problems,omitempty"`
 	Pruned    time.Time            `json:"pruned"`
@@ -63,6 +67,9 @@ func Load(dir string) *State {
 	}
 	if s.Read == nil {
 		s.Read = map[string]time.Time{}
+	}
+	if s.Running == nil {
+		s.Running = map[string]time.Time{}
 	}
 	if s.Problems == nil {
 		s.Problems = map[string]*Problem{}
@@ -154,11 +161,62 @@ func (s *State) Failed(kind string, now time.Time, err error, threshold int) (al
 	return alert
 }
 
+// Started notes that a backup starts to put load on the server.
+func (s *State) Started(class string, now time.Time) error {
+	return s.Change(func() { s.Read[class], s.Running[class] = now, now })
+}
+
+// Ended notes that a backup has a result, good or bad.
+func (s *State) Ended(class string) {
+	s.Change(func() { delete(s.Running, class) })
+}
+
+// Interrupted returns the classes of backups that never got a result. The caller
+// holds the lock, so they are not running.
+func (s *State) Interrupted() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.Running))
+}
+
+// TryAgain lets a backup that was interrupted be taken again before its next
+// regular time. It returns false if it already failed before.
+func (s *State) TryAgain(class, kind string) (ok bool) {
+	s.Change(func() {
+		if ok = s.Problems[kind] == nil; ok {
+			delete(s.Read, class)
+		}
+	})
+	return ok
+}
+
+// Untold saves a message that could not be sent.
+func (s *State) Untold(kind, text string) {
+	s.Change(func() {
+		if p := s.Problems[kind]; p != nil {
+			p.Untold = text
+		}
+	})
+}
+
+// AllUntold returns the messages that still have to be sent, by kind.
+func (s *State) AllUntold() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]string{}
+	for k, p := range s.Problems {
+		if p.Untold != "" {
+			out[k] = p.Untold
+		}
+	}
+	return out
+}
+
 // Alerted notes that someone was told about a problem.
 func (s *State) Alerted(kind string, now time.Time) {
 	s.Change(func() {
 		if p := s.Problems[kind]; p != nil {
-			p.Alerted = now
+			p.Alerted, p.Untold = now, ""
 		}
 	})
 }

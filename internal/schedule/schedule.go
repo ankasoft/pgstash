@@ -23,8 +23,19 @@ func ParseClock(s string) (Clock, error) {
 	return Clock{t.Hour(), t.Minute()}, nil
 }
 
+// on returns the moment with this time of day. If the clocks are put forward and
+// skip it, it is the first quarter of an hour after that.
 func (c Clock) on(day time.Time) time.Time {
-	return time.Date(day.Year(), day.Month(), day.Day(), c.Hour, c.Minute, 0, 0, day.Location())
+	date := func(h, m int) time.Time {
+		return time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, day.Location())
+	}
+	t := date(c.Hour, c.Minute)
+	if t.Hour() == c.Hour && t.Minute() == c.Minute {
+		return t
+	}
+	for t = t.Add(-4 * time.Hour); t.Day() != day.Day() || t.Hour()*60+t.Minute() < c.Hour*60+c.Minute; t = t.Add(Tick) {
+	}
+	return t
 }
 
 // last returns the newest moment with this time of day that is not after now.

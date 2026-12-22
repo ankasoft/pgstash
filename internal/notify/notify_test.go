@@ -18,6 +18,7 @@ func TestSend(t *testing.T) {
 		json.Unmarshal(b, &m)
 		got[r.URL.Path] = m
 		w.WriteHeader(status)
+		io.WriteString(w, "no such thing: "+r.URL.Path)
 	}))
 	defer srv.Close()
 	n := &Notifier{TelegramToken: "SECRET", TelegramChat: "42", Webhook: srv.URL + "/hook/SECRET", telegramAPI: srv.URL}
@@ -38,11 +39,11 @@ func TestSend(t *testing.T) {
 	// Errors must not reveal the secrets in the addresses.
 	status = http.StatusForbidden
 	err := n.Send(t.Context(), m)
-	if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "403") {
+	if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "403: no such thing") {
 		t.Errorf("got %v", err)
 	}
 	srv.Close()
-	if again, err := do(func() (*http.Request, error) { return http.NewRequest("GET", srv.URL+"/SECRET", nil) }); !again || err == nil || strings.Contains(err.Error(), "SECRET") {
+	if again, err := do(func() (*http.Request, error) { return http.NewRequest("GET", srv.URL+"/SECRET", nil) }, true); !again || err == nil || strings.Contains(err.Error(), "SECRET") {
 		t.Errorf("got %v %v", again, err)
 	}
 }

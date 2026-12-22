@@ -66,6 +66,9 @@ func scheduleCommand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// systemd doesn't pass these on, so the check must not use them either.
+	os.Unsetenv(config.EnvAccessKeyID)
+	os.Unsetenv(config.EnvSecretAccessKey)
 	if err := check(ctx, []string{"--config", path}); err != nil {
 		return fmt.Errorf("%w. Scheduled backups were not switched on", err)
 	}

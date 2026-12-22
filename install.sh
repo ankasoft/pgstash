@@ -52,6 +52,9 @@ main() {
 	if [ -z "${PGSTASH_URL:-}" ] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
 		gh attestation verify "$tmp/$file" --repo "$repo" >/dev/null || fail "GitHub does not confirm that $file was built from the source code of $repo"
 		echo "GitHub confirms that it was built from the source code of $repo"
+	else
+		echo "Its checksum is right. To check its origin as well, install and log in to GitHub's"
+		echo "gh program first, or run: gh attestation verify $bin/pgstash --repo $repo"
 	fi
 
 	old=$("$bin/pgstash" version 2>/dev/null || true)
