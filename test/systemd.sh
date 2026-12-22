@@ -36,7 +36,7 @@ sudo tee /etc/pgstash/config.toml >/dev/null <<END
 spool_dir = "/var/lib/pgstash"
 [storage]
 endpoint = "http://127.0.0.1:8333"
-bucket = "it"
+bucket = "pgstash-it"
 path_style = true
 access_key_id = "it"
 secret_access_key_file = "/etc/pgstash/secret"
@@ -51,16 +51,15 @@ checkpoint = "fast"
 night = "00:00"
 night_hours = 24
 END
-# seaweedfs creates a bucket on request.
 for _ in $(seq 60); do
-	echo 's3.bucket.create -name it' | docker exec -i pgstash-it-s3 weed shell && break
+	echo 's3.bucket.create -name pgstash-it' | docker exec -i pgstash-it-s3 weed shell && break
 	sleep 1
 done
 
 install # an upgrade keeps the configuration
 sudo grep -q pgstash-it-pg /etc/pgstash/config.toml
 
-if sudo pgstash status; then exit 1; fi # no backup, no timer
+if sudo pgstash status; then exit 1; fi # no backup yet
 sudo pgstash schedule on
 systemd-analyze verify /etc/systemd/system/pgstash.service /etc/systemd/system/pgstash.timer
 systemctl list-timers pgstash.timer | grep pgstash.service
@@ -71,4 +70,4 @@ sudo pgstash list production | grep full
 sudo env "PATH=$PATH" pgstash restore production --key dist/key.txt --to /var/tmp/restored --docker-image postgres:18 --min-free-gb 1
 sudo pgstash schedule off
 [ ! -e /etc/systemd/system/pgstash.timer ]
-if sudo pgstash status; then exit 1; fi # reports that the schedule is off
+sudo pgstash status | grep "timer is off"

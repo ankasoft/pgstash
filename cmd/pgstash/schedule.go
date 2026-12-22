@@ -110,9 +110,8 @@ func status(ctx context.Context, args []string) error {
 		}
 	}
 	bad, now := 0, time.Now()
-	if systemd.Available() && !systemd.Active(ctx) {
-		bad++
-		fmt.Print("Scheduled backups are off. Switch them on with: pgstash schedule on\n\n")
+	if systemd.Available() && !systemd.Active(ctx) { // not a problem if cron does it
+		fmt.Print("The systemd timer is off. Switch it on with: pgstash schedule on\n\n")
 	}
 	for i := range c.Servers {
 		s := &c.Servers[i]
