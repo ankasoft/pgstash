@@ -83,7 +83,7 @@ type Runner struct {
 	log     *slog.Logger
 	notify  sender
 
-	reading sync.Mutex // only one server is read at a time
+	heavy sync.Mutex // only one full backup or dump is read at a time, of all servers
 
 	// Replaced in tests.
 	now   func() time.Time
@@ -233,15 +233,20 @@ func (w *work) loop(ctx context.Context) {
 		if w.upload != nil {
 			h.Read[repo.ClassFull] = w.now() // one at a time, even if it takes days
 		}
-		if class := w.server.Schedule().Physical(w.now(), h); class != "" {
+		class := w.server.Schedule().Physical(w.now(), h)
+		if class == repo.ClassFull && !w.heavy.TryLock() {
+			// Later tonight. A small backup doesn't have to wait.
+			h.Read[class] = w.now()
+			class = w.server.Schedule().Physical(w.now(), h)
+		}
+		if class != "" {
 			busy = true
 			w.physical(ctx, class)
 		}
-		if ctx.Err() == nil && w.server.Schedule().DumpDue(w.now(), w.state.History()) {
+		if ctx.Err() == nil && w.server.Schedule().DumpDue(w.now(), w.state.History()) && w.heavy.TryLock() {
 			busy = true
-			w.reading.Lock()
 			err := w.x.Dump(ctx)
-			w.reading.Unlock()
+			w.heavy.Unlock()
 			w.finish(ctx, repo.ClassDump, err)
 		}
 		// Also after a failure: failed uploads leave something behind.
@@ -263,10 +268,12 @@ func (w *work) prunedLately() bool {
 	return ago >= 0 && ago < pruneEvery
 }
 
+// physical takes a backup. For a full one, the caller has locked heavy.
 func (w *work) physical(ctx context.Context, class string) {
-	w.reading.Lock()
 	publish, err := w.x.Read(ctx, class)
-	w.reading.Unlock()
+	if class == repo.ClassFull {
+		w.heavy.Unlock()
+	}
 	if err == nil && class == repo.ClassFull {
 		w.upload = make(chan error, 1)
 		go func(done chan<- error) { done <- publish(ctx) }(w.upload)

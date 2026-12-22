@@ -158,6 +158,9 @@ func Apply(ctx context.Context, r *repo.Repo, server string, p Policy, active []
 	if err != nil {
 		return res, err
 	}
+	if s.Clock.IsZero() && len(s.Stored)+len(s.Usable)+len(s.Bad)+len(s.Unpublished()) > 0 {
+		return res, errors.New("old backups can't be deleted, because storage doesn't say when its objects were stored")
+	}
 	pinned, oldPins, err := r.Pinned(ctx, server, s.Clock)
 	if err != nil {
 		return res, err

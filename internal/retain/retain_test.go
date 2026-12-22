@@ -458,3 +458,16 @@ func TestFailedUploadsDoNotPileUp(t *testing.T) {
 		t.Errorf("%+v", res)
 	}
 }
+
+func TestStorageWithoutTimes(t *testing.T) {
+	b := newBucket(t)
+	b.mem.Now = func() time.Time { return time.Time{} }
+	w, _ := b.mem.Create(t.Context(), "p/full/prod/"+repo.NewID(time.Now())+"/base.tar.age.00001")
+	w.Commit()
+	if _, err := b.apply(false); err == nil {
+		t.Error("nothing would ever be deleted, and nobody would know")
+	}
+	if _, err := newBucket(t).apply(false); err != nil {
+		t.Errorf("empty storage: %v", err)
+	}
+}

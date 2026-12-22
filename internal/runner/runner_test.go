@@ -369,62 +369,76 @@ func TestStoppedIsNotAFailure(t *testing.T) {
 	}
 }
 
-// While one server is read, others wait, but not while one is uploaded.
-func TestOneReadAtATime(t *testing.T) {
-	c := &config.Config{Servers: []config.Server{{Name: "a"}, {Name: "b"}, {Name: "c"}}}
+// Only one server is read completely at a time. Small backups of the others don't
+// wait for that.
+func TestOneHeavyReadAtATime(t *testing.T) {
+	w := newWorld(t, "[[server]]\nname = \"other\"\n")
+	start, base := time.Now(), w.now
+	const speed = 9000 // 15 minutes take 100 ms
+	r := &Runner{cfg: w.r.cfg, log: w.r.log, notify: &notify.Notifier{}}
+	r.now = func() time.Time { return base.Add(time.Since(start) * speed) }
+	r.sleep = func(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
+		return sleep(ctx, time.Now().Add(until.Sub(r.now())/speed+time.Millisecond), done)
+	}
 	var mu sync.Mutex
+	var log []string
 	reading, most := 0, 0
-	r := &Runner{cfg: c, log: slog.New(slog.DiscardHandler), notify: &notify.Notifier{}, now: time.Now, sleep: sleep}
-	all := make(chan struct{}, 3)
 	r.open = func(s *config.Server) (session, *state.State, error) {
-		dir := filepath.Join(t.TempDir(), s.Name)
+		dir := backup.Dir(r.cfg, s)
 		os.MkdirAll(dir, 0o700)
 		st := state.Load(dir)
-		st.Rebuild(nil)
-		return &slow{read: func() {
-			mu.Lock()
-			reading++
-			most = max(most, reading)
-			mu.Unlock()
-			time.Sleep(20 * time.Millisecond)
-			mu.Lock()
-			reading--
-			mu.Unlock()
-		}, publish: func() error {
-			all <- struct{}{}
-			for len(all) < 3 { // ends only if all three upload at once
-				if t.Context().Err() != nil {
-					return t.Context().Err()
-				}
-				time.Sleep(time.Millisecond)
+		if !st.Known {
+			st.Rebuild([]*repo.Manifest{{Class: repo.ClassFull, StartedAt: base.AddDate(0, 0, -7)}})
+			st = state.Load(dir)
+		}
+		return &slow{fake: fake{st: st}, read: func(class string) error {
+			at := r.now()
+			st.Started(class, at)
+			if class == repo.ClassFull {
+				mu.Lock()
+				reading++
+				most = max(most, reading)
+				mu.Unlock()
+				time.Sleep(350 * time.Millisecond)
+				mu.Lock()
+				reading--
+				mu.Unlock()
 			}
-			return nil
+			mu.Lock()
+			defer mu.Unlock()
+			log = append(log, s.Name+" "+class)
+			return st.Add(&repo.Manifest{Class: class, StartedAt: at})
 		}}, st, nil
 	}
-	for i := range c.Servers {
-		x, _, _ := r.open(&c.Servers[i])
-		w := &work{Runner: r, server: &c.Servers[i], x: x, state: state.Load(t.TempDir())}
-		go func() {
-			w.physical(t.Context(), repo.ClassFull)
-		}()
+	for range 2 { // the timer starts it again
+		if err := r.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for len(all) < 3 {
-		time.Sleep(time.Millisecond)
+	count := func(what string) (n int) {
+		for _, l := range log {
+			if strings.HasSuffix(l, what) {
+				n++
+			}
+		}
+		return n
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if most != 1 {
-		t.Errorf("%d servers were read at once", most)
+	if most != 1 || count(" full") != 2 {
+		t.Errorf("%d full reads at once: %q", most, log)
+	}
+	if first := slices.IndexFunc(log, func(l string) bool { return strings.HasSuffix(l, " full") }); first < 1 || !strings.HasSuffix(log[0], " daily") {
+		t.Errorf("small backups waited for a full one: %q", log)
 	}
 }
 
 type slow struct {
 	fake
-	read    func()
-	publish func() error
+	read func(class string) error
 }
 
-func (s *slow) Read(context.Context, string) (func(context.Context) error, error) {
-	s.read()
-	return func(context.Context) error { return s.publish() }, nil
+func (s *slow) Prune(context.Context) error { return nil }
+
+func (s *slow) Read(_ context.Context, class string) (func(context.Context) error, error) {
+	err := s.read(class)
+	return func(context.Context) error { return nil }, err
 }

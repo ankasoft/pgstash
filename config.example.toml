@@ -52,7 +52,9 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # database = "postgres"       # any database the user can connect to
 
 # Schedule, in the time zone of this machine. Full and daily backups are taken at
-# night. If the weekly full backup fails, the next night has another try.
+# night. While a full backup is being read, but not while it uploads, no other
+# backup of that server is taken. Only one server is read completely at a time.
+# If the weekly full backup fails, the next night has another try.
 # every = "30m"               # or "15m", "1h"
 # night = "03:00"
 # night_hours = 5             # how long after that a full backup may still start
