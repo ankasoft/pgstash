@@ -1,0 +1,27 @@
+name: release
+# Builds a draft release from a version tag. Someone has to look at it and
+# publish it by hand.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write # create the draft
+  id-token: write # sign the attestation
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # nothing from other workflow runs goes into a release
+      - run: go test ./...
+      - run: ./build.sh "$GITHUB_REF_NAME"
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
