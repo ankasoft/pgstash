@@ -120,6 +120,14 @@ pgstash sends no telemetry.
 - [ ] **First release**
 - [ ] Automatic restore tests
 - [ ] Continuous WAL archiving for point-in-time recovery
+- [ ] More places to store backups:
+  - [ ] SFTP
+  - [ ] Local disk or NAS
+  - [ ] Azure Blob Storage and Google Cloud Storage
+  - [ ] FTP, with TLS (FTPS) recommended
+- [ ] A second copy in another location, so one lost account doesn't cost you every backup
+
+Backups are encrypted before upload on every storage type. Protection against deletion depends on the storage: SFTP and FTP have no equivalent of a bucket lock.
 
 ## Contributing
 
