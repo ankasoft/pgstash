@@ -70,7 +70,7 @@ type jobScreen struct {
 	err   error
 	read  bool
 	up    int  // lines scrolled back from the end
-	shown bool // the result has been on the screen
+	moved bool // the user has scrolled
 }
 
 type jobMsg struct {
@@ -124,6 +124,7 @@ func (s *jobScreen) update(a *app, msg tea.Msg) tea.Cmd {
 			return s.init(a)
 		}
 	case tea.KeyPressMsg:
+		s.moved = true
 		switch msg.String() {
 		case "esc", "q":
 			a.pop()
@@ -218,8 +219,8 @@ func (s *jobScreen) view(a *app, w, h int) string {
 	}
 	head = append(head, "")
 	room := max(h-len(head), 1)
-	if !s.shown && !s.info.Active() && result >= 0 { // start reading at its top
-		s.shown, s.up = true, max(len(body)-room-result, 0)
+	if !s.moved && !s.info.Active() && result >= 0 { // start reading at its top
+		s.up = max(len(body)-room-result, 0)
 	}
 	s.up = min(s.up, max(len(body)-room, 0))
 	from := max(len(body)-room-s.up, 0)
