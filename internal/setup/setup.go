@@ -225,7 +225,8 @@ func CreateRole(role, password string) (string, error) {
 
 // Settings returns what else a server needs. Running it twice does no harm.
 func Settings(role string, summaries, dumps bool) []string {
-	var out []string
+	// To find configuration files that are not in the data directory.
+	out := []string{fmt.Sprintf("grant pg_read_all_settings to %s;", role)}
 	if dumps {
 		out = append(out, fmt.Sprintf("grant pg_read_all_data to %s;", role))
 	}

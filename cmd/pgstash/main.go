@@ -365,6 +365,9 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	fmt.Printf("Restored %s from %s in %s.\n", m.ID, m.Server, time.Since(start).Round(time.Second))
 	if res.Report == nil {
 		fmt.Printf("Every file is intact. The server was not started.\n\nData directory:  %s\n", res.Dir)
+		if len(res.Files) > 0 {
+			fmt.Printf("Not used:        %s\n", strings.Join(res.Files, ", "))
+		}
 		fmt.Println("Its configuration comes from the original server and may point to that server's\ndata directory, archive or primary. Review it before you start PostgreSQL.")
 		return nil
 	}

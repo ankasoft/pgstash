@@ -75,9 +75,13 @@ main() {
 
 	# shellcheck disable=SC2174 # /etc is there
 	mkdir -p -m 700 "$etc"
+	if [ -e "$etc/config.toml" ]; then
+		echo "Kept the configuration in $etc/config.toml"
+		return
+	fi
 	conf=$(mktemp "$etc/.config.XXXXXX")
 	cat "$tmp/config.example.toml" >"$conf" # stays private; with cp, it does not on Alpine
-	# Unlike mv, ln never replaces a configuration, not even a brand-new one.
+	# Unlike mv, ln never replaces a configuration that appeared in the meantime.
 	if ! ln "$conf" "$etc/config.toml" 2>/dev/null; then
 		[ -e "$etc/config.toml" ] || fail "could not write $etc/config.toml"
 		echo "Kept the configuration in $etc/config.toml"

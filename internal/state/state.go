@@ -44,6 +44,7 @@ type State struct {
 	NeedsFull string               `json:"needs_full,omitempty"` // the reason
 	Problems  map[string]*Problem  `json:"problems,omitempty"`
 	Pruned    time.Time            `json:"pruned"`
+	Notes     []string             `json:"notes,omitempty"` // about the newest physical backup; not problems
 
 	// Known is false if there was no usable file. It can be rebuilt from
 	// storage.

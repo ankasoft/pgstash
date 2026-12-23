@@ -277,6 +277,11 @@ func (s *statusScreen) details(a *app, x serverInfo, w int) []string {
 			out = append(out, wrong.Render(mark+l))
 		}
 	}
+	for _, n := range x.Notes {
+		for _, l := range strings.Split(wrap(clean("Note: "+n), w-4), "\n") {
+			out = append(out, faint.Render("  "+l))
+		}
+	}
 	return out
 }
 

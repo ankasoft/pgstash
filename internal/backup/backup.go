@@ -2,6 +2,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,6 +32,10 @@ const (
 	FileBase     = "base.tar"
 	FileWAL      = "pg_wal.tar"
 	FileManifest = manifestFile + ".zst"
+
+	// FileSettings holds configuration files from outside the data directory. Most
+	// backups have none.
+	FileSettings = "config.tar.zst"
 
 	manifestFile = "backup_manifest"
 )
@@ -238,6 +243,7 @@ type Upload struct {
 	x    *Session
 	m    *repo.Manifest
 	work string
+	conf []byte // a tar archive, or nil
 }
 
 // Manifest describes the backup.
@@ -300,9 +306,6 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	if err := x.reading(class); err != nil {
 		return nil, err
 	}
-	if info.UnloggedTables > 0 {
-		x.log.Warn("unlogged tables are restored empty. PostgreSQL does not include them in physical backups", "database", s.Database, "tables", info.UnloggedTables)
-	}
 	x.log.Info("reading from PostgreSQL", "version", info.Version, "class", class, "id", m.ID)
 	if err := baseBackup(ctx, j.t, u.work, parentManifest); err != nil {
 		return nil, err
@@ -323,6 +326,9 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 			return nil, err
 		}
 	}
+	conf := ReadSettings(ctx, j.t, info, bm)
+	u.conf = conf.Tar
+	x.note(notes(j.t, info, bm, conf))
 	before, markErr := writeMarker(ctx, j.t, info, m, uploading, published)
 	if parent != nil && !before[markOf(parent.ID)] {
 		return nil, errors.Join(errors.New("the server no longer has its record of the parent backup. It may have been rolled back during this backup, so the result can't be trusted"), markErr)
@@ -335,6 +341,19 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	x.active = append(x.active, m)
 	x.mu.Unlock()
 	return u, nil
+}
+
+// note saves what people should know about the newest backup, and logs what is new.
+func (x *Session) note(notes []string) {
+	old := x.State.Notes
+	for _, n := range notes {
+		if !slices.Contains(old, n) {
+			x.log.Warn(n)
+		}
+	}
+	if !slices.Equal(old, notes) {
+		x.State.Change(func() { x.State.Notes = notes })
+	}
 }
 
 // Publish uploads the backup. Its files are removed in any case.
@@ -356,6 +375,11 @@ func (u *Upload) Publish(ctx context.Context) error {
 			stored += ".zst"
 		}
 		if err := addFile(ctx, w, stored, filepath.Join(u.work, name), compress); err != nil {
+			return err
+		}
+	}
+	if u.conf != nil {
+		if err := addCompressed(ctx, w, FileSettings, bytes.NewReader(u.conf)); err != nil {
 			return err
 		}
 	}

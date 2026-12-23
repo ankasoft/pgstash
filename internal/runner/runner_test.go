@@ -604,8 +604,8 @@ func TestCancelledRequest(t *testing.T) {
 	}
 	// A request that someone else made since then stays, for whoever takes it.
 	w.ask(repo.ClassFull)
-	if err := w.r.RunAsked(t.Context(), id); err != nil {
-		t.Error(err)
+	if err := w.r.RunAsked(t.Context(), id); err == nil || !strings.Contains(err.Error(), "replaced") {
+		t.Errorf("got %v", err)
 	}
 	if a := asked(); a != repo.ClassFull {
 		t.Errorf("the request of someone else is gone")
@@ -674,5 +674,42 @@ func TestWaitedTooLong(t *testing.T) {
 	}
 	if err := w.r.RunAsked(t.Context(), id); err == nil || !strings.Contains(err.Error(), "not taken") {
 		t.Errorf("got %v", err)
+	}
+}
+
+// The last moment of the night for a full backup. A small one that was requested and
+// withdrawn doesn't take its place.
+func TestWithdrawnSmallOneBeforeFull(t *testing.T) {
+	for moment := 1; moment <= 10; moment++ {
+		w := newWorld(t, "")
+		id := w.ask(repo.ClassFrequent)
+		calls, withdrawn := 0, false
+		w.r.now = func() time.Time {
+			if calls++; calls == moment {
+				withdrawn = state.Answered(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), id)
+			}
+			return w.now
+		}
+		w.run()
+		full := slices.Contains(w.log, "11 03:00 full")
+		if withdrawn && !full {
+			t.Errorf("moment %d: %q", moment, w.log)
+		}
+	}
+}
+
+// A dump request gets too old while a physical backup is read.
+func TestDumpRequestExpires(t *testing.T) {
+	w := newWorld(t, "")
+	w.ask(repo.ClassDump)
+	w.fail = func(what string) error {
+		if what == repo.ClassFull {
+			w.now = w.now.Add(13 * time.Hour)
+		}
+		return nil
+	}
+	w.run()
+	if slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " dump") }) {
+		t.Errorf("a surprise in the middle of the day: %q", w.log)
 	}
 }

@@ -34,6 +34,11 @@ public_keys = [
 #   create role pgstash login replication password '...';
 #   host  replication  pgstash  127.0.0.1/32  scram-sha-256
 #
+# With this, backups include configuration files from outside the data directory,
+# such as those in /etc/postgresql:
+#
+#   grant pg_read_all_settings to pgstash;
+#
 # Incremental backups also need this. It takes effect without a restart:
 #
 #   alter system set summarize_wal = on;

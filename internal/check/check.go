@@ -18,6 +18,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/schedule"
+	"github.com/ankasoft/pgstash/internal/state"
 	"github.com/ankasoft/pgstash/internal/store"
 )
 
@@ -114,8 +115,17 @@ func Server(ctx context.Context, c *config.Config, s *config.Server) (note strin
 	if !i.SummarizeWAL {
 		note += ", summarize_wal is off: only full backups are possible"
 	}
-	if i.UnloggedTables > 0 {
-		note += fmt.Sprintf(", %d unlogged table(s) in %s: their content is not backed up", i.UnloggedTables, s.Database)
+	conf := backup.ReadSettings(ctx, t, i, nil)
+	if len(conf.Files) > 0 {
+		note += ", backups include " + strings.Join(conf.Files, ", ")
+	}
+	if conf.Problem != "" {
+		note += ", " + conf.Problem
+	}
+	for _, n := range state.Load(backup.Dir(c, s)).Notes {
+		if strings.HasPrefix(n, "UNLOGGED") { // the other one may be solved by now
+			note += ", " + n
+		}
 	}
 	if s.Dump != schedule.DumpOff {
 		conn := t.Conn

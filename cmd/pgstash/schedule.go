@@ -147,6 +147,9 @@ func status(ctx context.Context, args []string) error {
 		for _, p := range r.Problems {
 			fmt.Printf("  PROBLEM: %s\n", p)
 		}
+		for _, n := range r.Notes {
+			fmt.Printf("  note: %s\n", n)
+		}
 		if !r.Healthy {
 			bad++
 		}

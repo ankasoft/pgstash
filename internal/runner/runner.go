@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ankasoft/pgstash/internal/backup"
@@ -88,6 +89,7 @@ type Runner struct {
 
 	heavy fsutil.LockFile // only one full backup or dump is read at a time on this machine
 	only  string          // take just this request, by its ID
+	took  *atomic.Bool    // whether that has happened
 
 	// Reload reads the configuration again. It is called now and then while a run
 	// goes on, to find servers that were added. Optional.
@@ -194,13 +196,19 @@ func (c *crowd) join() bool {
 // RunAsked takes only the backup that was requested with this ID. While a full one
 // is being uploaded, small ones are taken as scheduled, because the timer can't.
 func (r *Runner) RunAsked(ctx context.Context, id string) error {
-	r.only = id
+	r.only, r.took = id, new(atomic.Bool)
 	err := r.Run(ctx)
 	for i := range r.cfg.Servers {
 		// Whoever stopped us doesn't want it later either.
 		s := &r.cfg.Servers[i]
-		if state.Answered(backup.Dir(r.cfg, s), id) && ctx.Err() == nil && err == nil {
+		waiting := state.Answered(backup.Dir(r.cfg, s), id)
+		if ctx.Err() != nil || err != nil || r.took.Load() {
+			continue
+		}
+		if waiting {
 			err = fmt.Errorf("%s: the backup was not taken, because another one was running for too long", s.Name)
+		} else if _, other := state.Asked(backup.Dir(r.cfg, s), r.now()); other != "" {
+			err = fmt.Errorf("%s: the backup was not taken, because a newer request has replaced this one", s.Name)
 		}
 	}
 	return errors.Join(err, ctx.Err())
@@ -356,34 +364,46 @@ func (w *work) loop(ctx context.Context) {
 			}
 			return w.server.Schedule().Physical(w.now(), h)
 		}
-		asked, id := w.request(w.server)
-		// answered returns false if it was withdrawn or replaced just now.
-		answered := func() bool { return state.Answered(backup.Dir(w.cfg, w.server), id) }
-		class := scheduled()
-		if asked == repo.ClassFull && w.upload != nil {
-			answered() // it is under way
-			asked = ""
+		// claim returns false if the request was withdrawn or replaced just now.
+		claim := func(id string) bool {
+			ok := state.Answered(backup.Dir(w.cfg, w.server), id)
+			if ok && w.only != "" && id == w.only {
+				w.took.Store(true)
+			}
+			return ok
 		}
-		if asked != "" && asked != repo.ClassDump {
-			class = asked
-		}
-		if class == repo.ClassFull && !w.tryHeavy() {
-			// Later. A small backup doesn't have to wait.
-			h.Read[class] = w.now()
-			class = scheduled()
-		}
-		if class != "" {
-			if class != asked || answered() || class == scheduled() {
-				busy = true
-				w.physical(ctx, class)
-			} else if class == repo.ClassFull {
+		class := ""
+		switch asked, id := w.request(w.server); {
+		case asked == "" || asked == repo.ClassDump:
+		case asked != repo.ClassFull:
+			if claim(id) {
+				class = asked
+			}
+		case w.upload != nil:
+			claim(id) // it is under way
+		case w.tryHeavy():
+			if claim(id) {
+				class = asked
+			} else {
 				w.heavy.Unlock()
 			}
 		}
-		dumpDue := w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History())
-		dump := asked == repo.ClassDump || dumpDue
-		if ctx.Err() == nil && dump && w.tryHeavy() {
-			if asked != repo.ClassDump || answered() || dumpDue {
+		if class == "" {
+			class = scheduled()
+			if class == repo.ClassFull && !w.tryHeavy() {
+				// Later. A small backup doesn't have to wait.
+				h.Read[class] = w.now()
+				class = scheduled()
+			}
+		}
+		if class != "" {
+			busy = true
+			w.physical(ctx, class)
+		}
+		due := w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History())
+		asked, id := w.request(w.server) // that may have taken hours
+		if ctx.Err() == nil && (due || asked == repo.ClassDump) && w.tryHeavy() {
+			if asked == repo.ClassDump && claim(id) || due {
 				busy = true
 				err := w.x.Dump(ctx)
 				w.heavy.Unlock()
@@ -550,6 +570,7 @@ type Report struct {
 	Asked    string               // the class of a requested backup that has not started
 	Request  string               // its ID
 	Problems []string
+	Notes    []string // worth knowing, but nothing is wrong
 	Next     time.Time
 	Healthy  bool
 }
@@ -557,7 +578,7 @@ type Report struct {
 // Status reads the saved state of a server.
 func Status(c *config.Config, s *config.Server, now time.Time) Report {
 	st := state.Load(backup.Dir(c, s))
-	r := Report{Last: st.Published, Running: st.Running, Next: s.Schedule().Next(now, st.History())}
+	r := Report{Last: st.Published, Running: st.Running, Notes: st.Notes, Next: s.Schedule().Next(now, st.History())}
 	r.Asked, r.Request = state.Asked(backup.Dir(c, s), now)
 	add := func(format string, a ...any) { r.Problems = append(r.Problems, fmt.Sprintf(format, a...)) }
 	var last time.Time

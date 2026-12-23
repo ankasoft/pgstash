@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,15 +39,19 @@ func (c Conn) Mounts() []Mount {
 
 // Info describes a running server.
 type Info struct {
-	VersionNum     int      `json:"version_num"`
-	Version        string   `json:"version"`
-	InRecovery     bool     `json:"in_recovery"`
-	Tablespaces    []string `json:"tablespaces"`
-	DataChecksums  bool     `json:"data_checksums"`
-	Superuser      string   `json:"superuser"`
-	CanReplicate   bool     `json:"can_replicate"`
-	WALLevel       string   `json:"wal_level"`
-	UnloggedTables int      `json:"unlogged_tables"` // in the connected database only
+	VersionNum    int               `json:"version_num"`
+	Version       string            `json:"version"`
+	InRecovery    bool              `json:"in_recovery"`
+	Tablespaces   []string          `json:"tablespaces"`
+	DataChecksums bool              `json:"data_checksums"`
+	Superuser     string            `json:"superuser"`
+	CanReplicate  bool              `json:"can_replicate"`
+	WALLevel      string            `json:"wal_level"`
+	Databases     map[string]string `json:"databases"` // names by OID
+
+	// Both are empty if the user may not see them.
+	DataDirectory string   `json:"data_directory"`
+	ConfigFiles   []string `json:"config_files"`
 
 	SystemIdentifier string `json:"system_identifier"`
 	StartTime        string `json:"start_time"` // when the server was started
@@ -69,7 +74,10 @@ const probeSQL = `select json_build_object(
  'superuser', (select rolname from pg_roles where oid = 10),
  'can_replicate', (select rolsuper or rolreplication from pg_roles where rolname = current_user),
  'wal_level', current_setting('wal_level'),
- 'unlogged_tables', (select count(*) from pg_class where relkind = 'r' and relpersistence = 'u'),
+ 'databases', (select json_object_agg(oid::text, datname) from pg_database),
+ 'data_directory', coalesce((select setting from pg_settings where name = 'data_directory'), ''),
+ 'config_files', (select coalesce(json_agg(f order by f), '[]') from
+  (select setting from pg_settings where name in ('config_file','hba_file','ident_file') union select sourcefile from pg_settings) s(f) where f <> ''),
  'system_identifier', (select system_identifier::text from pg_control_system()),
  'timeline', (select timeline_id from pg_control_checkpoint()),
  'start_time', extract(epoch from pg_postmaster_start_time())::text,
@@ -153,14 +161,23 @@ type BackupManifest struct {
 	StartLSN, EndLSN string
 	FileCount        int
 	TotalBytes       int64
+
+	// Unlogged holds the OIDs of the databases with unlogged tables.
+	Unlogged []string
+	// Other holds the files that are not part of PostgreSQL's own directories.
+	Other map[string]bool
 }
+
+// unloggedRE matches files that only unlogged tables and their indexes have. They
+// tell about all databases, without connecting to any.
+var unloggedRE = regexp.MustCompile(`^base/([0-9]+)/[0-9]+_init$`)
 
 // ReadBackupManifest reads a backup_manifest without holding its file list in
 // memory.
 func ReadBackupManifest(r io.Reader) (*BackupManifest, error) {
 	d := json.NewDecoder(r)
 	d.UseNumber()
-	m := &BackupManifest{}
+	m := &BackupManifest{Other: map[string]bool{}}
 	fail := func(err error) (*BackupManifest, error) {
 		return nil, fmt.Errorf("backup_manifest is not valid: %w", err)
 	}
@@ -185,12 +202,22 @@ func ReadBackupManifest(r io.Reader) (*BackupManifest, error) {
 				return fail(err)
 			}
 			for d.More() {
-				var f struct{ Size int64 }
+				var f struct {
+					Path string
+					Size int64
+				}
 				if err := d.Decode(&f); err != nil {
 					return fail(err)
 				}
 				m.FileCount++
 				m.TotalBytes += f.Size
+				if u := unloggedRE.FindStringSubmatch(f.Path); u != nil && !slices.Contains(m.Unlogged, u[1]) {
+					m.Unlogged = append(m.Unlogged, u[1])
+				}
+				own := strings.HasPrefix(f.Path, "base/") || strings.HasPrefix(f.Path, "global/") || strings.HasPrefix(f.Path, "pg_")
+				if f.Path != "" && (!own || strings.HasSuffix(f.Path, ".conf")) {
+					m.Other[f.Path] = true
+				}
 			}
 			if _, err := d.Token(); err != nil {
 				return fail(err)

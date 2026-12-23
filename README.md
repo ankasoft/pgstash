@@ -187,7 +187,10 @@ The timer starts pgstash every 15 minutes. If nothing is due, it reads a few sma
 */15 * * * * root /usr/local/bin/pgstash run 2>&1 | logger -t pgstash
 ```
 
-Not included in physical backups: the content of `UNLOGGED` tables, which PostgreSQL leaves out. Add a dump if you need it.
+Not included in physical backups:
+
+- The content of `UNLOGGED` tables, which PostgreSQL leaves out. `pgstash status` names the databases that have some. Add a dump if you need it.
+- TLS certificates and keys, and anything else outside the data directory. After v0.1.0-alpha, configuration files such as those in `/etc/postgresql` are included. A restore puts them in a directory of their own, `config.from-backup`, and doesn't use them.
 
 A full backup is the only one that puts real load on the server. It is taken at night only. While it uploads, small backups go on.
 
@@ -210,6 +213,10 @@ Don't lock the whole bucket, and don't lock anything for longer than it is kept.
 R2 also refuses to cancel an unfinished upload in a locked place. A backup that is interrupted while uploading can therefore leave up to 4 GiB behind that you don't see as a file. By default, R2 removes unfinished uploads after 7 days. We have not confirmed yet that it does so under a lock.
 
 On AWS S3, Object Lock works on versions of an object, and its default time applies to the whole bucket. Deleting only hides a locked object, so `check --locks` can't see the lock there. Add a lifecycle rule that removes old versions, and one for unfinished multipart uploads (R2 removes those by itself after 7 days). We have not tested this on AWS yet.
+
+## Security
+
+Found a way to read, delete or fake backups? Please [report it privately](SECURITY.md), not in an issue.
 
 ## Contributing
 

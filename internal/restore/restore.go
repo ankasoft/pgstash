@@ -33,6 +33,7 @@ const (
 	hbaFile     = "pgstash_hba.conf"
 	identFile   = "pgstash_ident.conf"
 	savedSuffix = ".from-backup"
+	settingsDir = "config" + savedSuffix // configuration from outside the data directory
 )
 
 // Options controls a restore.
@@ -126,12 +127,16 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	if err := fetchChain(ctx, r, chain, o, work, data, owner, log); err != nil {
 		return nil, err
 	}
+	files, err := fetchSettings(ctx, r, m, o.Identities, data, owner, log)
+	if err != nil {
+		return nil, err
+	}
 	if o.NoStart {
 		unix.Sync()
 		if err := os.Rename(data, target); err != nil {
 			return nil, err
 		}
-		return &Result{Dir: target}, nil
+		return &Result{Dir: target, Files: files}, nil
 	}
 
 	saved, err := setAside(data)
@@ -167,7 +172,7 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 		return nil, err
 	}
 	return &Result{
-		Dir: target, Files: saved, Report: rep,
+		Dir: target, Files: append(saved, files...), Report: rep,
 		Commands: startCommands(o.Runner, target, owner, m.Postgres.Superuser),
 	}, nil
 }
@@ -465,6 +470,32 @@ func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Ide
 		return errors.New("this backup has extra tablespaces, which are not supported")
 	}
 	return nil
+}
+
+// fetchSettings puts configuration files from outside the data directory next to the
+// data, for people. Nothing uses them. Without them the data is still complete, so
+// only an interruption is an error.
+func fetchSettings(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Identity, dir string, owner pg.Owner, log *slog.Logger) ([]string, error) {
+	if m.File(backup.FileSettings) == nil {
+		return nil, nil
+	}
+	var chown *pg.Owner
+	if owner.UID != os.Geteuid() {
+		chown = &owner
+	}
+	x, err := newExtractor(dir, chown)
+	if err != nil {
+		return nil, err
+	}
+	defer x.close()
+	if err := r.ReadFile(ctx, m, backup.FileSettings, ids, x.untar(settingsDir, path.Ext(backup.FileSettings))); err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		log.Warn("the configuration files from outside the data directory could not be restored. The data is not affected", "error", err)
+		return nil, x.root.RemoveAll(settingsDir)
+	}
+	return []string{settingsDir + "/"}, nil
 }
 
 // setAside renames settings that could connect the copy to production or run

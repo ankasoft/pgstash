@@ -4,7 +4,7 @@ This document describes how pgstash stores backups. It is the contract between
 versions of the tool: a newer pgstash must be able to restore every format that
 an older one wrote.
 
-The format is not frozen until the first release.
+The format is not frozen until the first stable release.
 
 ## Layout
 
@@ -47,10 +47,17 @@ objects in order gives one ordinary `age` file.
 | `base.tar.zst` | Data directory from `pg_basebackup` |
 | `pg_wal.tar.zst` | WAL needed to make the backup consistent |
 | `backup_manifest.zst` | PostgreSQL's own backup manifest |
+| `config.tar.zst` | Configuration files that are not in the data directory, with their full paths. Only if there are any |
 
 The extension of an archive names its compression: `.zst`, `.lz4`, `.gz`, or
 nothing after `.tar`. Only the data follows the `compression` setting. WAL and
 the manifest use zstd, except that `gzip` applies to WAL as well.
+
+`config.tar.zst` holds the main configuration file, `pg_hba.conf`, `pg_ident.conf` and
+all files that settings in use come from. It doesn't hold files that `pg_hba.conf` or
+`pg_ident.conf` include, nor certificates and keys. Every backup has its own copy, so a
+restore needs only the one of the last backup in the chain. Versions of pgstash that don't
+know this file ignore it.
 
 A `dump` consists of other files:
 
@@ -184,6 +191,10 @@ For a `dump`, decrypt every file with `age` and load `globals.sql` with `psql`. 
 load the databases with `pg_restore --create -d template1`, using the same or a
 newer PostgreSQL version. Always name the new server with `-h`, `-p` and `-U`. Without
 them, the programs may connect to a live one.
+
+The configuration files from outside the data directory, if the last backup has them:
+
+    cat config.tar.zst.age.* | age -d -i key.txt | zstd -d | tar -x -C somewhere-else
 
 Before you start PostgreSQL on a restored data directory, read its `postgresql.conf` and
 `postgresql.auto.conf`. They come from the original server and may point to
