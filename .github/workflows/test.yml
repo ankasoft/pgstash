@@ -16,7 +16,7 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet -tags integration ./...
       - run: go test -race ./...
-      - run: shellcheck install.sh build.sh test/systemd.sh
+      - run: shellcheck install.sh build.sh test/systemd.sh test/ui.sh
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 20

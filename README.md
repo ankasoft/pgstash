@@ -12,10 +12,10 @@
 **pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
 
 > [!IMPORTANT]
-> **Not ready for real data yet.** Scheduled full and incremental backups, `pg_dump`, alerts and restores work from the command line and are tested against PostgreSQL 17, 18 and 19. The terminal UI is still to come. This page describes the planned first release. Watch the repository to hear when it lands.
+> **Not ready for real data yet.** Scheduled full and incremental backups, `pg_dump`, alerts, restores and the terminal UI work and are tested against PostgreSQL 17, 18 and 19, but nobody has used them in production yet, and there is no release to install. Watch the repository to hear when it lands.
 
 <p align="center">
-  <img src="assets/tui-preview.svg" alt="Design preview of the status screen: three PostgreSQL servers, their last backups, and storage state" width="88%">
+  <img src="assets/tui.gif" alt="The terminal UI: the status of two PostgreSQL servers, picking a point in time, restoring it, and the settings" width="88%">
 </p>
 
 ## Why another backup tool?
@@ -42,7 +42,7 @@ This is a small synthetic database in a container, measured with PostgreSQL's ow
 
 ## How it compares
 
-| | **pgstash** <br><sub>planned</sub> | [Databasus](https://github.com/databasus/databasus) | [pgBackRest](https://pgbackrest.org) | [WAL-G](https://github.com/wal-g/wal-g) | [pg_back](https://github.com/orgrim/pg_back) | [dbk](https://github.com/tanzid64/tui-db-manager) |
+| | **pgstash** <br><sub>pre-alpha</sub> | [Databasus](https://github.com/databasus/databasus) | [pgBackRest](https://pgbackrest.org) | [WAL-G](https://github.com/wal-g/wal-g) | [pg_back](https://github.com/orgrim/pg_back) | [dbk](https://github.com/tanzid64/tui-db-manager) |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
 | **Interface** | Terminal UI, CLI | Web UI | CLI | CLI | CLI | Terminal UI, CLI |
 | **Runs without its own always-on service** | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
@@ -117,7 +117,7 @@ pgstash sends no telemetry.
 - [x] Back up to a real bucket and restore on an empty machine
 - [x] Incremental chain, `pg_dump`, compression choices
 - [x] Scheduling, retention, alerts and a one-line installer
-- [ ] Terminal UI
+- [x] Terminal UI
 - [ ] **First release**
 - [ ] Automatic restore tests
 - [ ] Continuous WAL archiving for point-in-time recovery
@@ -149,6 +149,15 @@ cp config.example.toml config.toml            # then edit it
 Run the tests with `go test ./...`. The end-to-end tests start their own PostgreSQL servers in Docker: `go test -tags integration ./test/integration`.
 
 How backups are stored, and how to restore them without pgstash, is described in [docs/format.md](docs/format.md).
+
+### The terminal UI
+
+Run `sudo pgstash` without a command. On a new machine it offers two things:
+
+- **Set up backups.** It finds the PostgreSQL servers in Docker and on the machine, and asks where the backups go and who can open them. It shows every SQL statement before it runs anything, and nothing changes before the last page. PostgreSQL never sees the new role's password, not even in its log.
+- **Restore from storage.** For the day the old server is gone: you need the storage access and your private key, nothing else.
+
+Later it shows whether your backups are fine, takes one now, restores, changes settings and tests them. Restores run on their own: you can close the terminal and look again later. Everything the UI does is also possible from the command line, and nothing keeps running when you leave it.
 
 ### Scheduled backups
 

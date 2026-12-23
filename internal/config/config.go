@@ -35,6 +35,14 @@ type Config struct {
 	Servers    []Server   `toml:"server"`
 }
 
+// Unfinished reports whether c is still the example that the installer copies, or
+// has parts of it that must be filled in.
+func Unfinished(c *Config) bool {
+	st := c.Storage
+	return strings.Contains(st.Endpoint, "ACCOUNT_ID") || st.AccessKeyID == "..." ||
+		slices.ContainsFunc(c.Encryption.PublicKeys, func(k string) bool { return strings.Contains(k, "...") })
+}
+
 // Notify says where problems are reported.
 type Notify struct {
 	TelegramTokenFile string `toml:"telegram_token_file"`
@@ -319,24 +327,33 @@ func (c *Config) Server(name string) (*Server, error) {
 	return &c.Servers[i], nil
 }
 
-// Repo opens the configured repository.
-func (c *Config) Repo() (*repo.Repo, error) {
-	id, secret := os.Getenv(EnvAccessKeyID), os.Getenv(EnvSecretAccessKey)
+// Credentials returns the access key of the storage service.
+func (c *Config) Credentials() (id, secret string, err error) {
 	if s := c.Storage.SecretAccessKey; s != "" {
-		id, secret = c.Storage.AccessKeyID, s
+		return c.Storage.AccessKeyID, s, nil
 	}
+	id, secret = os.Getenv(EnvAccessKeyID), os.Getenv(EnvSecretAccessKey)
 	if id == "" {
 		id = c.Storage.AccessKeyID
 	}
 	if secret == "" && c.Storage.SecretAccessKeyFile != "" {
 		b, err := readPrivate(c.Storage.SecretAccessKeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("storage.secret_access_key_file: %w", err)
+			return "", "", fmt.Errorf("storage.secret_access_key_file: %w", err)
 		}
 		secret = strings.TrimSpace(string(b))
 	}
 	if id == "" || secret == "" {
-		return nil, fmt.Errorf("storage credentials are missing: set access_key_id and secret_access_key_file, or %s and %s", EnvAccessKeyID, EnvSecretAccessKey)
+		return "", "", fmt.Errorf("storage credentials are missing: set access_key_id and secret_access_key_file, or %s and %s", EnvAccessKeyID, EnvSecretAccessKey)
+	}
+	return id, secret, nil
+}
+
+// Repo opens the configured repository.
+func (c *Config) Repo() (*repo.Repo, error) {
+	id, secret, err := c.Credentials()
+	if err != nil {
+		return nil, err
 	}
 	return &repo.Repo{
 		Store: store.NewS3(store.S3Config{

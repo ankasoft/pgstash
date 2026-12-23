@@ -17,6 +17,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	verify "github.com/ankasoft/pgstash/internal/check"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/crypt"
@@ -27,6 +29,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/restore"
 	"github.com/ankasoft/pgstash/internal/runner"
 	"github.com/ankasoft/pgstash/internal/store"
+	"github.com/ankasoft/pgstash/internal/ui"
 )
 
 // version is set at build time.
@@ -37,6 +40,7 @@ const defaultConfig = "/etc/pgstash/config.toml"
 const usage = `pgstash backs up PostgreSQL to S3 compatible storage.
 
 Usage:
+  pgstash                                  open the terminal UI; also "pgstash ui"
   pgstash keygen <file>                    create a private key, print its public key
   pgstash check [server] [--locks] [--notify]
                                            test the configuration, storage and servers;
@@ -79,7 +83,10 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return usageError{"no command given"}
+		if !terminal() {
+			return usageError{"no command given"}
+		}
+		args = []string{"ui"}
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if os.Getenv(job.EnvLog) == "json" {
@@ -105,6 +112,16 @@ func run(ctx context.Context, args []string) error {
 		return status(ctx, args)
 	case "prune":
 		return prune(ctx, args, log)
+	case "ui":
+		fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+		cfg := fs.String("config", defaultConfig, "configuration `file`")
+		if _, err := parse(fs, args, 0, 0); err != nil {
+			return err
+		}
+		if !terminal() {
+			return errors.New("the terminal UI needs a terminal")
+		}
+		return ui.Run(ctx, *cfg, version)
 	case "job": // started by the terminal UI
 		pos, err := parse(flag.NewFlagSet("job", flag.ContinueOnError), args, 1, 1)
 		if err != nil {
@@ -125,6 +142,9 @@ func run(ctx context.Context, args []string) error {
 	}
 	return usageError{fmt.Sprintf("unknown command %q", cmd)}
 }
+
+// terminal reports whether a person is looking.
+func terminal() bool { return term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd()) }
 
 // parse accepts flags before and after the positional arguments.
 func parse(fs *flag.FlagSet, args []string, minArgs, maxArgs int) ([]string, error) {
@@ -245,6 +265,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	id := fs.String("backup", "latest", "backup `ID`, latest, or latest-dump. A dump is only downloaded and checked")
 	image := fs.String("docker-image", "", "use the PostgreSQL programs of this Docker `image`")
 	bin := fs.String("bin-dir", "", "use the PostgreSQL programs in this `directory`")
+	cpus := fs.Float64("cpus", 0, "how many CPUs the PostgreSQL programs in Docker may use, as a `number`; 0 means all")
 	minFree := fs.Float64("min-free-gb", 5, "free disk space to leave, in `GB`")
 	noStart := fs.Bool("no-start", false, "verify the files, but don't start the restored server or read its tables")
 	pos, err := parse(fs, args, 1, 1)
@@ -298,7 +319,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	var runner pg.Runner = &pg.Native{BinDir: *bin}
 	if *image != "" {
-		runner = &pg.Docker{Image: *image, Scope: "restore:" + abs}
+		runner = &pg.Docker{Image: *image, Scope: "restore:" + abs, CPUs: *cpus}
 	}
 	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major(), m.Class == repo.ClassDump); err != nil {
 		return err

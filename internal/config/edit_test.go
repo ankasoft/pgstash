@@ -106,3 +106,29 @@ func TestEditFollowsLinks(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestCreateAndAddServer(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "sub", "c.toml")
+	c := &Config{SpoolDir: "/var/lib/pgstash", Storage: Storage{Endpoint: "https://example.com", Bucket: "b", Prefix: "x/", AccessKeyID: "id", SecretAccessKeyFile: "/etc/pgstash/secret"},
+		Encryption: Encryption{PublicKeys: []string{"age1a", "age1b"}},
+		Servers:    []Server{{Name: "one", DockerContainer: "pg", User: "pgstash", PasswordFile: "/etc/pgstash/pgpass", Every: "15m", Dump: "daily"}}}
+	if err := Create(f, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddServer(f, &Server{Name: "two", Port: 5433, User: "pgstash"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddServer(f, &Server{Name: "one"}); err == nil {
+		t.Error("the same name was added twice")
+	}
+	got, err := Load(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Servers) != 2 || got.Servers[0].Every != "15m" || got.Servers[1].Port != 5433 || got.Storage.Prefix != "x/" || len(got.Encryption.PublicKeys) != 2 {
+		t.Errorf("got %+v", got)
+	}
+	if fi, _ := os.Stat(f); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v", fi.Mode())
+	}
+}

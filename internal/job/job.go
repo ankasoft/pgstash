@@ -91,9 +91,9 @@ func defaultDir() string {
 // passed on to the job, which may be started by systemd.
 var environment = []string{"PATH", "HOME", "LANG", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"}
 
-// Start starts a job. Secrets are files that exist only while it runs; %s in the
-// arguments is replaced by the directory they are in.
-func Start(ctx context.Context, s Spec, secrets map[string][]byte) (id string, err error) {
+// Start starts a job. files may return files that exist only while it runs, and
+// arguments that name them. It is told their directory.
+func Start(ctx context.Context, s Spec, files func(dir string) (args []string, content map[string][]byte)) (id string, err error) {
 	clean()
 	id = repo.NewID(time.Now())
 	dir := filepath.Join(Dir, id)
@@ -105,14 +105,14 @@ func Start(ctx context.Context, s Spec, secrets map[string][]byte) (id string, e
 			os.RemoveAll(dir)
 		}
 	}()
-	for name, b := range secrets {
-		if err := os.WriteFile(filepath.Join(dir, secretsDir, name), b, 0o600); err != nil {
-			return "", err
+	if files != nil {
+		more, content := files(filepath.Join(dir, secretsDir))
+		for name, b := range content {
+			if err := os.WriteFile(filepath.Join(dir, secretsDir, name), b, 0o600); err != nil {
+				return "", err
+			}
 		}
-	}
-	s.Args = slices.Clone(s.Args)
-	for i, a := range s.Args {
-		s.Args[i] = strings.ReplaceAll(a, "%s", filepath.Join(dir, secretsDir))
+		s.Args = append(slices.Clone(s.Args), more...)
 	}
 	s.Created, s.Env = time.Now(), map[string]string{}
 	for _, k := range environment {

@@ -308,20 +308,19 @@ func checkTarget(target string) error {
 	return nil
 }
 
-// checkSpace estimates the need from the size of the unpacked files. WAL is
-// covered by the distance between the backup's start and end. All parts of a
-// chain and the combined result, which is no larger than their sum, exist at
-// the same time.
-func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
+// Need estimates the disk space for restoring a chain from the size of the
+// unpacked files. WAL is covered by the distance between the backup's start and
+// end. All parts of a chain and the combined result, which is no larger than their
+// sum, exist at the same time.
+func Need(chain []*repo.Manifest) (int64, error) {
 	m := chain[len(chain)-1]
-	free, err := fsutil.Free(dir)
-	if err != nil {
-		return err
+	if m.Class == repo.ClassDump {
+		return m.StoredBytes(), nil
 	}
 	start, err1 := repo.ParseLSN(m.Postgres.StartLSN)
 	end, err2 := repo.ParseLSN(m.Postgres.EndLSN)
 	if err := errors.Join(err1, err2); err != nil {
-		return err
+		return 0, err
 	}
 	const segments = 3 * 16 << 20 // partly used WAL files
 	var need int64
@@ -332,7 +331,18 @@ func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
 		need = 2*need + int64(end-start) + segments
 	}
 	need += int64(end-start) + segments
-	need += need / 20
+	return need + need/20, nil
+}
+
+func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
+	need, err := Need(chain)
+	if err != nil {
+		return err
+	}
+	free, err := fsutil.Free(dir)
+	if err != nil {
+		return err
+	}
 	if free-need < minFree {
 		return fmt.Errorf("restoring needs about %s plus a reserve of %s, but only %s is free in %s", fsutil.Size(need), fsutil.Size(minFree), fsutil.Size(free), dir)
 	}

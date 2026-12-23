@@ -68,6 +68,8 @@ sudo journalctl -u pgstash.service --no-pager | tail -30
 sudo pgstash status
 sudo pgstash list production | grep full
 sudo env "PATH=$PATH" pgstash restore production --key dist/key.txt --to /var/tmp/restored --docker-image postgres:18 --min-free-gb 1
+command -v tmux || sudo apt-get install -y tmux
+sudo env CI=true test/ui.sh production dist/key.txt
 sudo pgstash schedule off
 [ ! -e /etc/systemd/system/pgstash.timer ]
 sudo pgstash status | grep "timer is off"

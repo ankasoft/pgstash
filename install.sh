@@ -81,10 +81,10 @@ main() {
 
 		Next steps:
 		  1. On ANOTHER computer, create your keys:  pgstash keygen key.txt
-		  2. Edit $etc/config.toml
-		  3. Test it:                                pgstash check
-		  4. Take the first backup:                  pgstash backup <server>
-		  5. Switch on scheduled backups:            pgstash schedule on
+		  2. Here, set everything up, or restore:    sudo pgstash
+
+		Without the terminal UI: edit $etc/config.toml, then run
+		pgstash check, pgstash schedule on, and pgstash backup <server>
 	END
 }
 

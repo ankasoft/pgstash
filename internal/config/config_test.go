@@ -109,3 +109,13 @@ func TestSecretFileMustBePrivate(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestExampleIsUnfinished(t *testing.T) {
+	c, err := Load("../../config.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !Unfinished(c) {
+		t.Error("the example counts as a real configuration")
+	}
+}

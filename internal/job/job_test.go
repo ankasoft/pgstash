@@ -44,7 +44,9 @@ func fakeRun(ctx context.Context, args []string) error {
 func start(t *testing.T, args ...string) string {
 	t.Helper()
 	Dir = filepath.Join(t.TempDir(), "jobs")
-	id, err := Start(t.Context(), Spec{Title: "test", Args: args, Gentle: true}, map[string][]byte{"key": []byte("12345")})
+	id, err := Start(t.Context(), Spec{Title: "test", Args: args, Gentle: true}, func(dir string) ([]string, map[string][]byte) {
+		return []string{filepath.Join(dir, "key")}, map[string][]byte{"key": []byte("12345")}
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +70,7 @@ func wait(t *testing.T, id, state string) Info {
 }
 
 func TestJob(t *testing.T) {
-	id := start(t, "ok", "%s/key")
+	id := start(t, "ok")
 	wait(t, id, Done)
 	lines, err := Log(id)
 	if err != nil || len(lines) != 2 || lines[0].Text != "read" || lines[0].Attrs["secret"] != 5.0 || lines[1].Text != "all done" {
