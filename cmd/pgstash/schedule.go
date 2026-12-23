@@ -18,6 +18,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/runner"
+	"github.com/ankasoft/pgstash/internal/store"
 	"github.com/ankasoft/pgstash/internal/systemd"
 )
 
@@ -217,10 +218,13 @@ func checkLocks(ctx context.Context, r *repo.Repo, s *config.Server) (protected,
 			return nil, nil, err
 		}
 		r.Store.Delete(ctx, key)
-		if _, err := r.Store.Stat(ctx, key); err == nil {
+		switch _, err := r.Store.Stat(ctx, key); {
+		case err == nil:
 			protected = append(protected, class)
-		} else {
+		case errors.Is(err, store.ErrNotFound):
 			open = append(open, class)
+		default:
+			return nil, nil, err
 		}
 	}
 	return protected, open, nil

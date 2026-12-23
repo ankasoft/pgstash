@@ -185,6 +185,8 @@ pgstash deletes backups that are [no longer needed](docs/format.md#which-backups
 
 Don't lock the whole bucket, and don't lock anything for longer than it is kept. Then test it with `pgstash check --locks`.
 
+R2 also refuses to cancel an unfinished upload in a locked place. A backup that is interrupted while uploading can therefore leave up to 4 GiB behind that you don't see as a file. By default, R2 removes unfinished uploads after 7 days. We have not confirmed yet that it does so under a lock.
+
 On AWS S3, Object Lock works on versions of an object, and its default time applies to the whole bucket. Deleting only hides a locked object, so `check --locks` can't see the lock there. Add a lifecycle rule that removes old versions, and one for unfinished multipart uploads (R2 removes those by itself after 7 days). We have not tested this on AWS yet.
 
 ## Contributing

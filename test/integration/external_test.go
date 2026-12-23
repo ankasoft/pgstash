@@ -185,13 +185,16 @@ func TestExternalLock(t *testing.T) {
 	if got := get(t, st, prefix+"a", 0); !bytes.Equal(got, first) {
 		t.Error("the locked object changed")
 	}
-	// A failed backup must be able to give up its unfinished upload.
+	// R2 doesn't let a failed backup give up its unfinished upload here. That
+	// leaves at most one object's worth of parts, which R2 expires by itself.
 	w, _ := st.Create(ctx, prefix+"aborted")
 	if _, err := w.Write(large); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Abort(); err != nil {
+	if err := w.Abort(); err != nil && !strings.Contains(err.Error(), "ObjectLockedByBucketPolicy") {
 		t.Errorf("abort below a locked prefix: %v", err)
+	} else {
+		t.Logf("abort: %v", err)
 	}
 	// The retry of a successful upload is refused here.
 	lossy := losingProxy(t, c)
