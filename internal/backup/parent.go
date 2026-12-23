@@ -56,7 +56,7 @@ func root(m *repo.Manifest) string {
 // chooseParent picks the newest published backup that a new one can build on. A
 // new full backup comes first, even if smaller ones on top of the old one were
 // taken while it was being uploaded.
-func chooseParent(dir, class string, ms []*repo.Manifest, i *pg.Info, server string, now time.Time) (*repo.Manifest, error) {
+func chooseParent(dir, class string, ms []*repo.Manifest, i *pg.Info, server string, keys []string, now time.Time) (*repo.Manifest, error) {
 	if !i.SummarizeWAL {
 		return nil, errors.New("incremental backups need summarize_wal = on in postgresql.conf; no restart is needed. Then take a full backup")
 	}
@@ -74,6 +74,9 @@ func chooseParent(dir, class string, ms []*repo.Manifest, i *pg.Info, server str
 			continue
 		}
 		err := usableParent(dir, m, i, marks, now)
+		if err == nil && !oneKeyOpens(m, ms, keys) {
+			err = errors.New("the public keys were replaced since then, so nobody could open both with one private key")
+		}
 		if err == nil {
 			return m, nil
 		}
@@ -82,6 +85,18 @@ func chooseParent(dir, class string, ms []*repo.Manifest, i *pg.Info, server str
 		}
 	}
 	return nil, &NoParentError{class, reason}
+}
+
+// oneKeyOpens reports whether the private key of one of the current public keys is
+// enough for m and everything it builds on.
+func oneKeyOpens(m *repo.Manifest, all []*repo.Manifest, keys []string) bool {
+	needed := map[string]bool{m.ID: true}
+	for _, a := range m.Ancestors {
+		needed[a.ID] = true
+	}
+	return slices.ContainsFunc(keys, func(k string) bool {
+		return !slices.ContainsFunc(all, func(x *repo.Manifest) bool { return needed[x.ID] && !slices.Contains(x.Encryption.Recipients, k) })
+	})
 }
 
 func usableParent(dir string, m *repo.Manifest, i *pg.Info, marks map[string]bool, now time.Time) error {

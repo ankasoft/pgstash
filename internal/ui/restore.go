@@ -14,6 +14,7 @@ import (
 
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/fsutil"
+	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/restore"
 )
@@ -77,7 +78,7 @@ func (s *restoreScreen) build(a *app) {
 		if !isKey(v) && !filepath.IsAbs(v) {
 			return errors.New("use the full path, such as /root/key.txt")
 		}
-		return a.be.keyFits(v, s.m)
+		return a.be.keyFits(v, s.chain)
 	}
 	free := fmt.Sprintf("/var/lib/pgstash-restored/%s-%s", s.m.Server, pointOf(s.m).Local().Format("20060102-1504"))
 	for n, base := 2, free; n < 100; n++ {
@@ -92,7 +93,7 @@ func (s *restoreScreen) build(a *app) {
 	try := choiceField("try", "Test", "yes", "The test starts the restored server without network and reads every table. Skip it only if the server can't start without extensions that you will install later. The files are verified in any case.",
 		option{"yes", "start it and read all tables (recommended)"}, option{"no", "only verify the files"})
 	try.hidden = s.dump
-	s.form = newForm(key, dir, choiceField("how", "PostgreSQL", "0", "The programs of the same major version unpack and check the backup.", how...), image, try, buttonField("go", "Continue"))
+	s.form = newForm(key, dir, choiceField("how", "PostgreSQL", "0", "These programs unpack and check the backup. The first choice fits where it was taken. On another system, text may sort differently, and indexes on text would have to be rebuilt.", how...), image, try, buttonField("go", "Continue"))
 	image.hidden = func() bool { return s.form == nil || s.form.value("how") != otherImage }
 	s.form.focus()
 }
@@ -117,6 +118,11 @@ func (s *restoreScreen) checkDir(a *app, v string) error {
 		return errors.New("this directory has files in it. Use a new one")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if !s.dump() && s.plan().program.image != "" {
+		if err := pg.CheckTarget(v); err != nil {
+			return err
+		}
 	}
 	need, err := restore.Need(s.chain)
 	if err != nil {
@@ -148,6 +154,10 @@ func (s *restoreScreen) update(a *app, msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case []program:
 		s.programs, s.looked = msg, true
+		if len(msg) == 0 {
+			s.err = fmt.Errorf("neither Docker nor the programs of PostgreSQL %d were found here. Install one of them, then try again", s.m.Postgres.Major())
+			return nil
+		}
 		s.build(a)
 		return nil
 	case startedMsg:
@@ -168,7 +178,11 @@ func (s *restoreScreen) update(a *app, msg tea.Msg) tea.Cmd {
 		return nil
 	}
 	pressed, cmd := s.form.update(msg)
-	if k := s.form.get("key"); isKey(k.text.Value()) {
+	k := s.form.get("key")
+	if v := k.text.Value(); keyRE.MatchString(v) && !isKey(v) { // a whole key file
+		k.text.SetValue(strings.ReplaceAll(onlyKeys(v), "\n", " "))
+	}
+	if isKey(k.text.Value()) {
 		k.text.EchoMode = textinput.EchoPassword // nobody should read it from the screen
 	} else {
 		k.text.EchoMode = textinput.EchoNormal

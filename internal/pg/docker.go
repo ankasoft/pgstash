@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,15 @@ func bind(m Mount) string {
 		s += ",readonly"
 	}
 	return s
+}
+
+// CheckTarget refuses directories that a restored server in Docker can't use: it
+// runs as postgres, and images keep their own /root closed to that account.
+func CheckTarget(dir string) error {
+	if os.Geteuid() == 0 && strings.HasPrefix(filepath.Clean(dir)+"/", "/root/") {
+		return errors.New("a server in Docker can't use a directory below /root. Restore to another place, such as /var/lib/pgstash-restored")
+	}
+	return checkMount(dir)
 }
 
 func checkMount(p string) error {
@@ -126,6 +136,18 @@ func (d *Docker) Reap(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Fetch downloads the image if this machine doesn't have it.
+func (d *Docker) Fetch(ctx context.Context, starting func()) error {
+	if _, err := output(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", d.Image); err == nil {
+		return nil
+	} else if !strings.Contains(strings.ToLower(err.Error()), "no such image") {
+		return err
+	}
+	starting()
+	_, err := output(ctx, "docker", "pull", "--quiet", d.Image)
+	return err
 }
 
 func (d *Docker) DefaultOwner(ctx context.Context) (Owner, error) {

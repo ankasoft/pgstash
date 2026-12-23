@@ -109,6 +109,15 @@ func (c Conn) SQL(ctx context.Context, r Runner, script string) (string, error) 
 	return out.String(), err
 }
 
+// Identify connects like pg_basebackup does, for which pg_hba.conf has its own rules,
+// and returns the system identifier.
+func (c Conn) Identify(ctx context.Context, r Runner) (string, error) {
+	var out bytes.Buffer
+	err := r.Run(ctx, Tool{Name: "psql", Args: append(slices.Clone(psqlArgs), "-d", "dbname=replication replication=true", "-c", "IDENTIFY_SYSTEM"), Env: c.Env(), Mounts: c.Mounts(), Stdout: &out})
+	id, _, _ := strings.Cut(strings.TrimSpace(out.String()), "|")
+	return id, err
+}
+
 // SupportedVersion explains why no backup is possible, or returns nil.
 func (i *Info) SupportedVersion() error {
 	if major := i.VersionNum / 10000; major < 17 || major > 19 {

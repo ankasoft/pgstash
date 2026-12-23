@@ -94,7 +94,7 @@ var environment = []string{"PATH", "HOME", "LANG", "DOCKER_HOST", "DOCKER_CONFIG
 // Start starts a job. files may return files that exist only while it runs, and
 // arguments that name them. It is told their directory.
 func Start(ctx context.Context, s Spec, files func(dir string) (args []string, content map[string][]byte)) (id string, err error) {
-	clean()
+	Clean()
 	id = repo.NewID(time.Now())
 	dir := filepath.Join(Dir, id)
 	if err := os.MkdirAll(filepath.Join(dir, secretsDir), 0o700); err != nil {
@@ -349,8 +349,8 @@ func parseLine(s string) Line {
 	return l
 }
 
-// clean removes old jobs, and secrets that a killed one left behind.
-func clean() {
+// Clean removes old jobs, and secrets that a killed one left behind.
+func Clean() {
 	for _, i := range List() {
 		if i.Active() {
 			continue

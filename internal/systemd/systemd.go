@@ -109,6 +109,9 @@ func Install(ctx context.Context, exe, config string) error {
 	if err != nil {
 		return err
 	}
+	if other := Config(); other != "" && other != config {
+		return fmt.Errorf("scheduled backups on this machine use %s. There can be only one configuration. To change it, run \"pgstash schedule off\" first", other)
+	}
 	for name, text := range units {
 		p := filepath.Join(Dir, name)
 		if err := os.WriteFile(p+".tmp", []byte(text), 0o644); err != nil {
@@ -122,6 +125,18 @@ func Install(ctx context.Context, exe, config string) error {
 		return err
 	}
 	return systemctl(ctx, "enable", "--now", timer)
+}
+
+// Config returns the configuration that scheduled backups use, or an empty string.
+func Config() string {
+	b, _ := os.ReadFile(filepath.Join(Dir, service))
+	for l := range strings.Lines(string(b)) {
+		if cmd, ok := strings.CutPrefix(l, "ExecStart="); ok {
+			_, path, _ := strings.Cut(strings.TrimSpace(cmd), " --config ")
+			return path
+		}
+	}
+	return ""
 }
 
 // Remove stops the timer and removes the units. A backup that is running goes on.

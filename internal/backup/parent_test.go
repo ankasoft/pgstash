@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +19,11 @@ type history struct {
 	now  time.Time
 	ms   []*repo.Manifest
 	info *pg.Info
+	keys []string
 }
 
 func newHistory(t *testing.T) *history {
-	h := &history{t: t, dir: t.TempDir(), now: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}
+	h := &history{t: t, dir: t.TempDir(), keys: []string{"age1a", "age1b"}, now: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}
 	os.Mkdir(filepath.Join(h.dir, parentsDir), 0o700)
 	h.info = &pg.Info{VersionNum: 180001, SystemIdentifier: "1", Timeline: 1, SummarizeWAL: true, SummariesFrom: "0/1000028", CurrentLSN: "1/0"}
 	return h
@@ -31,6 +33,7 @@ func newHistory(t *testing.T) *history {
 func (h *history) add(class string, age time.Duration, lsn string, ancestors ...*repo.Manifest) *repo.Manifest {
 	start := h.now.Add(-age)
 	m := &repo.Manifest{ID: repo.NewID(start), Class: class, StartedAt: start, Postgres: repo.Postgres{VersionNum: 180001, SystemIdentifier: "1", Timeline: 1, StartLSN: lsn, EndLSN: lsn}}
+	m.Encryption.Recipients = slices.Clone(h.keys)
 	for _, a := range ancestors {
 		m.Ancestors = append(m.Ancestors, a.Ref())
 	}
@@ -42,7 +45,7 @@ func (h *history) add(class string, age time.Duration, lsn string, ancestors ...
 }
 
 func (h *history) choose(class string) (*repo.Manifest, error) {
-	return chooseParent(h.dir, class, h.ms, h.info, "prod", h.now)
+	return chooseParent(h.dir, class, h.ms, h.info, "prod", h.keys, h.now)
 }
 
 func TestChooseParent(t *testing.T) {
@@ -126,5 +129,22 @@ func TestUnsafeParentsAreRefused(t *testing.T) {
 		if _, err := h.choose(repo.ClassFrequent); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: got %v", name, err)
 		}
+	}
+}
+
+// A new key can be added at any time, but after a replacement one private key would
+// not open the whole chain.
+func TestReplacedKeys(t *testing.T) {
+	h := newHistory(t)
+	f := h.add(repo.ClassFull, 60*time.Hour, "0/3000028")
+	h.keys = []string{"age1b", "age1c"}
+	d := h.add(repo.ClassDaily, 20*time.Hour, "0/5000028", f)
+	if m, err := h.choose(repo.ClassFrequent); m != d {
+		t.Errorf("one key stayed: %v, %v", m, err)
+	}
+	h.keys = []string{"age1c"} // opens the daily one, but not what it builds on
+	var np *NoParentError
+	if _, err := h.choose(repo.ClassFrequent); !errors.As(err, &np) || !strings.Contains(err.Error(), "public keys were replaced") {
+		t.Errorf("got %v", err)
 	}
 }

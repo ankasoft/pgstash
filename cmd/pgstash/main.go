@@ -263,7 +263,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	to := fs.String("to", "", "new `directory` for the restored data (required)")
 	key := fs.String("key", "", "private key `file` (required)")
 	id := fs.String("backup", "latest", "backup `ID`, latest, or latest-dump. A dump is only downloaded and checked")
-	image := fs.String("docker-image", "", "use the PostgreSQL programs of this Docker `image`")
+	image := fs.String("docker-image", "", "use the PostgreSQL programs of this Docker `image`. It is downloaded if it is missing")
 	bin := fs.String("bin-dir", "", "use the PostgreSQL programs in this `directory`")
 	cpus := fs.Float64("cpus", 0, "how many CPUs the PostgreSQL programs in Docker may use, as a `number`; 0 means all")
 	minFree := fs.Float64("min-free-gb", 5, "free disk space to leave, in `GB`")
@@ -319,7 +319,16 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	var runner pg.Runner = &pg.Native{BinDir: *bin}
 	if *image != "" {
-		runner = &pg.Docker{Image: *image, Scope: "restore:" + abs, CPUs: *cpus}
+		if m.Class != repo.ClassDump {
+			if err := pg.CheckTarget(abs); err != nil {
+				return err
+			}
+		}
+		d := &pg.Docker{Image: *image, Scope: "restore:" + abs, CPUs: *cpus}
+		if err := d.Fetch(ctx, func() { log.Info("downloading the Docker image", "image", *image) }); err != nil {
+			return err
+		}
+		runner = d
 	}
 	if err := pg.CheckVersion(ctx, runner, m.Postgres.Major(), m.Class == repo.ClassDump); err != nil {
 		return err

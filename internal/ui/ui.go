@@ -12,10 +12,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/ankasoft/pgstash/internal/job"
 )
 
 // Run shows the interface until the user quits.
 func Run(ctx context.Context, configPath, version string) error {
+	job.Clean() // a killed one may have left secrets behind
 	a := newApp(ctx, &local{path: configPath, version: version}, version)
 	_, err := tea.NewProgram(a, tea.WithContext(ctx)).Run()
 	if err == nil && a.leave != "" {

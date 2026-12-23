@@ -552,3 +552,30 @@ func TestAddedServer(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// While something else is being read, a request waits instead of ending without a
+// backup: the timer may be off.
+func TestRequestWaitsForTheMachine(t *testing.T) {
+	w := newWorld(t, "")
+	w.ask(repo.ClassFull)
+	other := fsutil.LockFile{Path: w.r.heavy.Path}
+	if ok, err := other.TryLock(); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	wait, waits := w.r.sleep, 0
+	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
+		if done != nil {
+			return wait(ctx, until, done, wake)
+		}
+		if waits++; waits == 3 {
+			other.Unlock()
+		}
+		return nil, false
+	}
+	if err := w.r.RunAsked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if waits != 3 || !slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " full") }) {
+		t.Errorf("waited %d times: %q", waits, w.log)
+	}
+}

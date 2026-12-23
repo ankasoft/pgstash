@@ -104,6 +104,9 @@ func Server(ctx context.Context, c *config.Config, s *config.Server) (note strin
 	if i.FreeSlots < 2 && !backup.HasMarker(i.Slots, s.Name) {
 		return "", errors.New("only one replication slot is free, but incremental backups need two: one that stays and one while a backup runs. Raise max_replication_slots")
 	}
+	if _, err := t.Conn.Identify(ctx, t.Runner); err != nil {
+		return "", fmt.Errorf("queries work, but the replication connection that backups need does not. Check the lines for \"replication\" in pg_hba.conf: %w", err)
+	}
 	note = "PostgreSQL " + i.Version
 	if !i.DataChecksums {
 		note += ", page checksums are off: damage in the live data can go unnoticed"
@@ -126,6 +129,15 @@ func Server(ctx context.Context, c *config.Config, s *config.Server) (note strin
 		}
 	}
 	return note, nil
+}
+
+// Identity returns the system identifier of the server that backups are taken from.
+func Identity(ctx context.Context, c *config.Config, s *config.Server) (string, error) {
+	t, err := backup.NewTarget(ctx, c, s)
+	if err != nil {
+		return "", err
+	}
+	return t.Conn.Identify(ctx, t.Runner)
 }
 
 // Storage writes, reads, lists and deletes a small object.

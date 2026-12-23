@@ -199,11 +199,21 @@ func (r *Runner) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	start := func(r *Runner, s *config.Server) {
 		wg.Go(func() {
+			told := false
 			for {
 				if err := r.server(ctx, s); err != nil {
 					mu.Lock()
 					errs[s.Name] = fmt.Errorf("%s: %w", s.Name, err) // the last one is enough
 					mu.Unlock()
+				} else if r.askedOnly && r.asked(s) != "" && ctx.Err() == nil {
+					// Something else is being read. The timer may be off, so
+					// nobody would take care of the request later.
+					if !told {
+						r.log.Info("waiting for another backup on this machine", "server", s.Name)
+						told = true
+					}
+					r.sleep(ctx, r.now().Add(5*time.Second), nil, func() bool { return ctx.Err() != nil })
+					continue
 				}
 				all.leave()
 				wake := func() bool { return r.asked(s) != "" }

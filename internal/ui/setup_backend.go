@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/ankasoft/pgstash/internal/check"
@@ -37,7 +36,7 @@ type setupPlan struct {
 	name           string         // of the server that is added
 	fresh          bool           // there is no configuration yet
 
-	created, saved bool // the role, the secrets
+	created, saved, written bool // the role, the secrets, the configuration
 }
 
 const spoolDir = "/var/lib/pgstash"
@@ -98,14 +97,14 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 				return "", err
 			}
 			if p.fresh {
-				f, err := l.saveSecret("secret-access-key", p.cfg.Storage.SecretAccessKey)
+				f, err := l.newSecret("secret-access-key", p.cfg.Storage.SecretAccessKey)
 				if err != nil {
 					return "", err
 				}
 				p.cfg.Storage.SecretAccessKeyFile = f
 			}
 			pass := strings.NewReplacer(`\`, `\\`, ":", `\:`).Replace(p.password)
-			f, err := l.saveSecret("pgpass-"+s.Name, "*:*:*:"+p.role+":"+pass)
+			f, err := l.newSecret("pgpass-"+s.Name, "*:*:*:"+p.role+":"+pass)
 			s.PasswordFile = f
 			return "in " + filepath.Dir(l.path) + ", only for this account", err
 		})
@@ -120,17 +119,30 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 	if err := step("connect as "+p.role, func() (string, error) { return check.Server(ctx, p.cfg, s) }); err != nil {
 		return err
 	}
-	err := step("write "+l.path, func() (string, error) {
-		if p.fresh {
+	if p.info != nil && p.info.SystemID != "" {
+		// Two clusters can share a port if only one of them listens on TCP.
+		if id, err := check.Identity(ctx, p.cfg, s); err != nil {
+			return err
+		} else if id != p.info.SystemID {
+			err := fmt.Errorf("%s:%d is another PostgreSQL server than the one you chose. Let that one listen on its own port at %s, then run the setup again", s.Host, s.Port, s.Host)
+			report(check.Result{What: "compare the servers", Err: err})
+			return err
+		}
+	}
+	if !p.written {
+		err := step("write "+l.path, func() (string, error) {
+			if !p.fresh {
+				return "", config.AddServer(l.path, s)
+			}
+			if c, err := config.Load(l.path); err == nil && !config.Unfinished(c) {
+				return "", errors.New("someone else has just written it. Leave the setup and start again")
+			}
 			return "", config.Create(l.path, p.cfg)
+		})
+		if err != nil {
+			return err
 		}
-		if c, err := config.Load(l.path); err == nil && slices.ContainsFunc(c.Servers, func(x config.Server) bool { return x.Name == s.Name }) {
-			return "", nil // an earlier try got this far
-		}
-		return "", config.AddServer(l.path, s)
-	})
-	if err != nil {
-		return err
+		p.written = true
 	}
 	return step("switch on scheduled backups", func() (string, error) {
 		if !systemd.Available() {

@@ -109,7 +109,7 @@ func TestKilledJob(t *testing.T) {
 	b, _ := os.ReadFile(f)
 	year := time.Now().Format("2006-")
 	os.WriteFile(f, []byte(strings.Replace(string(b), `"created":"`+year, `"created":"2020-`, 1)), 0o600)
-	clean()
+	Clean()
 	if len(List()) != 0 {
 		t.Error("old jobs are kept")
 	}

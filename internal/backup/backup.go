@@ -270,7 +270,7 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	}
 	var parent *repo.Manifest
 	if class != repo.ClassFull {
-		if parent, err = chooseParent(x.dir, class, published, info, s.Name, time.Now()); err != nil {
+		if parent, err = chooseParent(x.dir, class, published, info, s.Name, m.Encryption.Recipients, time.Now()); err != nil {
 			var np *NoParentError
 			if errors.As(err, &np) {
 				x.State.Change(func() { x.State.NeedsFull = np.Reason })

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -42,7 +43,7 @@ type backend interface {
 	withdraw(server string)
 
 	programs(ctx context.Context, m *repo.Manifest) []program
-	keyFits(key string, m *repo.Manifest) error
+	keyFits(key string, chain []*repo.Manifest) error
 	free(dir string) (int64, error)
 	startRestore(ctx context.Context, c *config.Config, p restorePlan) (id string, err error)
 	job(id string) (job.Info, []job.Line, error)
@@ -152,11 +153,17 @@ func (l *local) timerState() string {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		l.timer, l.checked = timerOff, time.Now()
-		if systemd.Active(ctx) {
+		if l.scheduled(ctx) {
 			l.timer = timerOn
 		}
 	}
 	return l.timer
+}
+
+// scheduled reports whether the timer is on and serves our configuration.
+func (l *local) scheduled(ctx context.Context) bool {
+	path, err := filepath.Abs(l.path)
+	return err == nil && systemd.Available() && systemd.Config() == path && systemd.Active(ctx)
 }
 
 func (l *local) overview() overview {
@@ -231,7 +238,7 @@ func (l *local) ask(ctx context.Context, server, class string) error {
 	}
 	// If the timer is on, its pgstash must do it: during the hours a full backup
 	// uploads, only that one can go on with the scheduled ones.
-	if systemd.Available() && systemd.Active(ctx) {
+	if l.scheduled(ctx) {
 		err = systemd.StartNow(ctx)
 	} else {
 		_, err = job.Start(ctx, job.Spec{Title: "Back up " + server, Args: []string{"run", "--requested", "--config", l.path}, Gentle: true}, nil)
@@ -271,38 +278,60 @@ func (l *local) programs(ctx context.Context, m *repo.Manifest) []program {
 	if i := m.Postgres.Image; i != "" && i != images[0] {
 		images = append([]string{i}, images...)
 	}
+	var docker []program
 	for _, i := range images {
 		p := program{image: i, label: "Docker image " + i}
 		if exec.CommandContext(ctx, "docker", "image", "inspect", i).Run() != nil {
 			p.label += " (will be downloaded)"
 		}
-		out = append(out, p)
+		docker = append(docker, p)
 	}
-	return out
+	return inOrder(out, docker, m.Postgres.Image != "")
+}
+
+// inOrder puts the kind of programs first that the backup was taken from. With
+// another C library, text can sort in another way, and indexes on it are wrong.
+func inOrder(native, docker []program, fromDocker bool) []program {
+	if fromDocker {
+		return append(docker, native...)
+	}
+	return append(native, docker...)
 }
 
 const keyPrefix = "AGE-SECRET-KEY-"
 
+var keyRE = regexp.MustCompile(`(?i)AGE-SECRET-KEY-1[0-9A-Z]+`)
+
+// onlyKeys drops the comments around the private keys in a pasted key file.
+func onlyKeys(s string) string {
+	if ks := keyRE.FindAllString(s, -1); len(ks) > 0 {
+		return strings.Join(ks, "\n")
+	}
+	return s
+}
+
 func isKey(s string) bool { return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), keyPrefix) }
 
 // keyFits checks a private key without downloading anything.
-func (l *local) keyFits(key string, m *repo.Manifest) error {
+func (l *local) keyFits(key string, chain []*repo.Manifest) error {
 	var ids []age.Identity
 	var err error
 	if isKey(key) {
-		if ids, err = age.ParseIdentities(strings.NewReader(strings.TrimSpace(key))); err != nil {
+		if ids, err = age.ParseIdentities(strings.NewReader(onlyKeys(key))); err != nil {
 			return errors.New("this is not a complete private key")
 		}
 	} else if ids, err = crypt.LoadIdentities(key); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		x, ok := id.(*age.X25519Identity)
-		if !ok || slices.Contains(m.Encryption.Recipients, x.Recipient().String()) {
-			return nil // we can't tell in advance for other kinds
+	for _, m := range chain {
+		if !slices.ContainsFunc(ids, func(id age.Identity) bool {
+			x, ok := id.(*age.X25519Identity)
+			return !ok || slices.Contains(m.Encryption.Recipients, x.Recipient().String()) // we can't tell in advance for other kinds
+		}) {
+			return fmt.Errorf("this key does not open the backup from %s. It was encrypted for %s", pointOf(m).Local().Format("2006-01-02 15:04"), strings.Join(m.Encryption.Recipients, " and "))
 		}
 	}
-	return errors.New("this key does not open the backup. It was encrypted for " + strings.Join(m.Encryption.Recipients, " and "))
+	return nil
 }
 
 func (l *local) free(dir string) (int64, error) { return fsutil.Free(dir) }
@@ -333,7 +362,7 @@ func (l *local) startRestore(ctx context.Context, c *config.Config, p restorePla
 		conf, sec, key := filepath.Join(dir, "config.toml"), filepath.Join(dir, "storage"), p.key
 		content := map[string][]byte{"storage": []byte(secret)}
 		if isKey(key) {
-			content["key"] = []byte(strings.TrimSpace(key) + "\n")
+			content["key"] = []byte(onlyKeys(key) + "\n")
 			key = filepath.Join(dir, "key")
 		}
 		st.AccessKeyID, st.SecretAccessKeyFile, st.MaxAttempts = id, sec, 0 // a long download rides out outages
@@ -383,6 +412,34 @@ func (l *local) testAlert(ctx context.Context) error {
 }
 
 func (l *local) edit(changes []config.Change) error { return config.Edit(l.path, changes) }
+
+// newSecret writes a new file next to the configuration. It never replaces one,
+// which may belong to a server that works.
+func (l *local) newSecret(name, value string) (string, error) {
+	dir, err := filepath.Abs(filepath.Dir(l.path))
+	if err != nil {
+		return "", err
+	}
+	for n := 1; ; n++ {
+		p := filepath.Join(dir, name)
+		if n > 1 {
+			p = fmt.Sprintf("%s-%d", p, n)
+		}
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if errors.Is(err, os.ErrExist) && n < 1000 {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = f.WriteString(value + "\n")
+		if err = errors.Join(err, f.Close()); err != nil {
+			os.Remove(p)
+			return "", err
+		}
+		return p, nil
+	}
+}
 
 // saveSecret writes a file next to the configuration that only we can read.
 func (l *local) saveSecret(name, value string) (string, error) {

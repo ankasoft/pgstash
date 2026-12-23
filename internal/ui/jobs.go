@@ -181,7 +181,7 @@ func (s *jobScreen) view(a *app, w, h int) string {
 			continue
 		}
 		t := faint.Render(l.Time.Local().Format("15:04:05")+" ") + clean(l.Text)
-		for _, k := range []string{"id", "part", "size", "parts", "database", "error", "message"} {
+		for _, k := range []string{"id", "part", "size", "parts", "database", "image", "error", "message"} {
 			if v, ok := l.Attrs[k].(string); ok {
 				t += faint.Render("  " + k + " " + clean(v))
 			}

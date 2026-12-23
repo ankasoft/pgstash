@@ -146,6 +146,7 @@ type Info struct {
 	Tablespaces int      `json:"tablespaces"`
 	Bytes       int64    `json:"bytes"`
 	Roles       []string `json:"roles"` // that begin like ours
+	SystemID    string   `json:"system_id"`
 }
 
 // Role is the account that pgstash connects as.
@@ -158,6 +159,7 @@ func (s *Server) Look(ctx context.Context) (*Info, error) {
  'in_recovery', pg_is_in_recovery(), 'checksums', current_setting('data_checksums') = 'on',
  'summaries', coalesce(current_setting('summarize_wal', true), 'off') = 'on', 'wal_level', current_setting('wal_level'),
  'tablespaces', (select count(*) from pg_tablespace where spcname not in ('pg_default','pg_global')),
+ 'system_id', (select system_identifier::text from pg_control_system()),
  'bytes', (select sum(pg_database_size(oid)) from pg_database),
  'roles', (select coalesce(json_agg(rolname), '[]') from pg_roles where rolname like '`+Role+`%'));`)
 	if err != nil {

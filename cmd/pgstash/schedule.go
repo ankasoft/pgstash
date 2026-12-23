@@ -14,6 +14,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/backup"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/fsutil"
+	"github.com/ankasoft/pgstash/internal/job"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/runner"
 	"github.com/ankasoft/pgstash/internal/systemd"
@@ -31,6 +32,7 @@ func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	job.Clean() // a killed one may have left secrets behind
 	r, err := runner.New(c, version, log)
 	if err != nil {
 		return err

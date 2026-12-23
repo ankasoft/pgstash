@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -36,6 +37,7 @@ type fake struct {
 
 	listErr, checkErr error
 	keyErr            error
+	programs_         []program
 	applyErr          []error // of each try
 	plan              restorePlan
 	setup             *setupPlan
@@ -65,10 +67,10 @@ func (f *fake) ask(_ context.Context, server, class string) error {
 }
 func (f *fake) withdraw(server string) { f.do("withdraw %s", server) }
 func (f *fake) programs(context.Context, *repo.Manifest) []program {
-	return []program{{image: "postgres:18", label: "Docker image postgres:18"}}
+	return f.programs_
 }
-func (f *fake) keyFits(string, *repo.Manifest) error { return f.keyErr }
-func (f *fake) free(string) (int64, error)           { return f.space, nil }
+func (f *fake) keyFits(string, []*repo.Manifest) error { return f.keyErr }
+func (f *fake) free(string) (int64, error)             { return f.space, nil }
 func (f *fake) startRestore(_ context.Context, _ *config.Config, p restorePlan) (string, error) {
 	f.plan = p
 	return "20261223T120000Z-aaaaaaaa", nil
@@ -150,8 +152,9 @@ func newFake() *fake {
 	return &fake{
 		over: overview{host: "db1", path: "/etc/pgstash/config.toml", cfg: c, timer: timerOn,
 			servers: []serverInfo{{name: "production", where: "Docker", Report: r}, {name: "reporting", where: "native", Report: r}}},
-		all:   &listing{at: noon, usable: []*repo.Manifest{full, dump, daily, last}, scan: &repo.Scan{}},
-		space: 100 << 30,
+		all:       &listing{at: noon, usable: []*repo.Manifest{full, dump, daily, last}, scan: &repo.Scan{}},
+		space:     100 << 30,
+		programs_: []program{{image: "postgres:18", label: "Docker image postgres:18"}},
 	}
 }
 
@@ -524,6 +527,56 @@ func TestAddServer(t *testing.T) {
 	d.press("enter")
 	if p := f.setup; p.fresh || len(p.cfg.Servers) != 3 || p.entry().Port != 5433 || p.password != "pw" || len(f.over.cfg.Servers) != 2 {
 		t.Errorf("got %+v", p)
+	}
+}
+
+func TestNoPrograms(t *testing.T) {
+	f := newFake()
+	f.programs_ = nil
+	drive(t, f).press("r enter").see("neither Docker nor the programs of PostgreSQL 18")
+}
+
+func TestPastedKeyFile(t *testing.T) {
+	id, _ := age.GenerateX25519Identity()
+	d := drive(t, newFake()).press("r enter")
+	d.paste("# created: 2026-12-23T00:00:00Z\n# public key: "+id.Recipient().String()+"\n"+id.String()+"\n").dont("AGE-SECRET-KEY-1", "created:")
+	if got := d.a.top().(*restoreScreen).form.value("key"); got != id.String() {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Every part of a chain needs a key that opens it.
+func TestKeyFitsWholeChain(t *testing.T) {
+	old, _ := age.GenerateX25519Identity()
+	id, _ := age.GenerateX25519Identity()
+	f := manifest(repo.ClassFull, noon)
+	d := manifest(repo.ClassDaily, noon, f)
+	f.Encryption.Recipients, d.Encryption.Recipients = []string{old.Recipient().String()}, []string{id.Recipient().String()}
+	l := &local{}
+	if l.keyFits(id.String(), []*repo.Manifest{f, d}) == nil || l.keyFits(id.String(), []*repo.Manifest{d}) != nil || l.keyFits(id.String()+" "+old.String(), []*repo.Manifest{f, d}) != nil {
+		t.Error("wrong answer")
+	}
+}
+
+func TestSecretsAreNotReplaced(t *testing.T) {
+	l := &local{path: t.TempDir() + "/config.toml"}
+	a, err1 := l.newSecret("pgpass-x", "1")
+	b, err2 := l.newSecret("pgpass-x", "2")
+	if err1 != nil || err2 != nil || a == b {
+		t.Fatal(a, b, err1, err2)
+	}
+	if got, _ := os.ReadFile(a); string(got) != "1\n" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestProgramsFitTheBackup(t *testing.T) {
+	native, docker := []program{{binDir: "/x"}}, []program{{image: "postgres:18"}, {image: "other"}}
+	if got := inOrder(native, docker, true); got[0].image != "postgres:18" || len(got) != 3 {
+		t.Errorf("got %v", got)
+	}
+	if got := inOrder(native, docker, false); got[0].binDir != "/x" || len(got) != 3 {
+		t.Errorf("got %v", got)
 	}
 }
 
