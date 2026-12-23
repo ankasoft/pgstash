@@ -11,6 +11,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/check"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/fsutil"
+	"github.com/ankasoft/pgstash/internal/job"
 	"github.com/ankasoft/pgstash/internal/schedule"
 	pgsetup "github.com/ankasoft/pgstash/internal/setup"
 	"github.com/ankasoft/pgstash/internal/systemd"
@@ -74,7 +75,11 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
 		return err
 	}
-	d, err := os.Open(filepath.Dir(l.path))
+	// The same place for every configuration, because they share the timer.
+	if err := os.MkdirAll(job.Dir, 0o700); err != nil {
+		return err
+	}
+	d, err := os.Open(job.Dir)
 	if err != nil {
 		return err
 	}

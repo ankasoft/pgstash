@@ -153,7 +153,8 @@ func (r *Runner) tryHeavy() bool {
 
 // asked returns the class of the backup that someone requested.
 func (r *Runner) asked(s *config.Server) string {
-	return state.Asked(backup.Dir(r.cfg, s), r.now())
+	class, _ := state.Asked(backup.Dir(r.cfg, s), r.now())
+	return class
 }
 
 // crowd counts the servers that are being worked on.
@@ -184,14 +185,15 @@ func (c *crowd) join() bool {
 
 // RunAsked takes only the backups that someone asked for. While a full one is
 // being uploaded, small ones are taken as scheduled, because the timer can't.
-func (r *Runner) RunAsked(ctx context.Context) error {
+// id is the request this run was started for.
+func (r *Runner) RunAsked(ctx context.Context, id string) error {
 	r.askedOnly = true
 	err := r.Run(ctx)
 	if ctx.Err() == nil {
 		return err
 	}
-	for i := range r.cfg.Servers { // whoever stopped us doesn't want them later either
-		state.Answered(backup.Dir(r.cfg, &r.cfg.Servers[i]))
+	for i := range r.cfg.Servers { // whoever stopped us doesn't want it later either
+		state.Answered(backup.Dir(r.cfg, &r.cfg.Servers[i]), id)
 	}
 	return errors.Join(err, ctx.Err())
 }
@@ -346,9 +348,11 @@ func (w *work) loop(ctx context.Context) {
 			}
 			return w.server.Schedule().Physical(w.now(), h)
 		}
-		asked, class := w.asked(w.server), scheduled()
+		asked, id := state.Asked(backup.Dir(w.cfg, w.server), w.now())
+		answered := func() { state.Answered(backup.Dir(w.cfg, w.server), id) }
+		class := scheduled()
 		if asked == repo.ClassFull && w.upload != nil {
-			w.answered() // it is under way
+			answered() // it is under way
 			asked = ""
 		}
 		if asked != "" && asked != repo.ClassDump {
@@ -362,7 +366,7 @@ func (w *work) loop(ctx context.Context) {
 		if class != "" {
 			busy = true
 			if class == asked {
-				w.answered()
+				answered()
 			}
 			w.physical(ctx, class)
 		}
@@ -370,7 +374,7 @@ func (w *work) loop(ctx context.Context) {
 		if ctx.Err() == nil && dump && w.tryHeavy() {
 			busy = true
 			if asked == repo.ClassDump {
-				w.answered()
+				answered()
 			}
 			err := w.x.Dump(ctx)
 			w.heavy.Unlock()
@@ -390,8 +394,6 @@ func (w *work) loop(ctx context.Context) {
 		}
 	}
 }
-
-func (w *work) answered() { state.Answered(backup.Dir(w.cfg, w.server)) }
 
 func (w *work) prunedLately() bool {
 	ago := w.now().Sub(w.state.LastPrune())
@@ -542,7 +544,8 @@ type Report struct {
 // Status reads the saved state of a server.
 func Status(c *config.Config, s *config.Server, now time.Time) Report {
 	st := state.Load(backup.Dir(c, s))
-	r := Report{Last: st.Published, Running: st.Running, Asked: state.Asked(backup.Dir(c, s), now), Next: s.Schedule().Next(now, st.History())}
+	r := Report{Last: st.Published, Running: st.Running, Next: s.Schedule().Next(now, st.History())}
+	r.Asked, _ = state.Asked(backup.Dir(c, s), now)
 	add := func(format string, a ...any) { r.Problems = append(r.Problems, fmt.Sprintf(format, a...)) }
 	var last time.Time
 	for class, b := range st.Published {

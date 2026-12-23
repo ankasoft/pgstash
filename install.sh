@@ -36,8 +36,9 @@ main() {
 		url=https://github.com/$repo/releases/latest/download
 	fi
 
+	staged=
 	tmp=$(mktemp -d)
-	trap 'rm -rf "$tmp"; rm -f "$bin/.pgstash.new"' EXIT
+	trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
 	trap 'exit 1' HUP INT TERM
 
 	echo "Downloading $file"
@@ -49,21 +50,22 @@ main() {
 		grep "^[0-9a-f]\{64\}  $f\$" "$tmp/SHA256SUMS" >"$tmp/sum" || fail "SHA256SUMS does not name $f"
 		(cd "$tmp" && sha256sum -c sum >/dev/null 2>&1) || fail "$f is damaged: its checksum is wrong"
 	done
-	if [ -z "${PGSTASH_URL:-}" ] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+	if [ -z "${PGSTASH_URL:-}" ] && command -v gh >/dev/null && gh attestation verify --help >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
 		gh attestation verify "$tmp/$file" --repo "$repo" >/dev/null || fail "GitHub does not confirm that $file was built from the source code of $repo"
 		echo "GitHub confirms that it was built from the source code of $repo"
 	else
-		echo "Its checksum is right. To check its origin as well, install and log in to GitHub's"
-		echo "gh program first, or run: gh attestation verify $bin/pgstash --repo $repo"
+		echo "Its checksum is right. To check its origin as well, install and log in to a recent"
+		echo "version of GitHub's gh program first, or run: gh attestation verify $bin/pgstash --repo $repo"
 	fi
 
 	old=$("$bin/pgstash" version 2>/dev/null || true)
 	mkdir -p "$bin"
-	cp "$tmp/$file" "$bin/.pgstash.new"
-	chmod 755 "$bin/.pgstash.new"
-	new=$("$bin/.pgstash.new" version) || fail "the downloaded program does not run on this machine"
+	staged=$(mktemp "$bin/.pgstash.XXXXXX") # its own, in case someone else installs now
+	cp "$tmp/$file" "$staged"
+	chmod 755 "$staged"
+	new=$("$staged" version) || fail "the downloaded program does not run on this machine"
 	# Renaming is safe even while a backup is running.
-	mv "$bin/.pgstash.new" "$bin/pgstash"
+	mv "$staged" "$bin/pgstash"
 
 	if [ -n "$old" ]; then
 		echo "Upgraded from $old to $new"
@@ -80,7 +82,8 @@ main() {
 	cat <<-END
 
 		Next steps:
-		  1. On ANOTHER computer, create your keys:  pgstash keygen key.txt
+		  1. On ANOTHER computer, create your keys:  age-keygen -o key.txt
+		     (from https://github.com/FiloSottile/age; on Linux also: pgstash keygen key.txt)
 		  2. Here, set everything up, or restore:    sudo pgstash
 
 		Without the terminal UI: edit $etc/config.toml, then run

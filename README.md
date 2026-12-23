@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-pre--alpha-f2a600" alt="Status: pre-alpha">
+  <img src="https://img.shields.io/badge/status-alpha-f2a600" alt="Status: alpha">
   <img src="https://img.shields.io/badge/PostgreSQL-17%20%7C%2018%20%7C%2019-336791?logo=postgresql&logoColor=white" alt="PostgreSQL 17, 18 and 19">
   <img src="https://img.shields.io/badge/storage-R2%20%7C%20S3-257de0" alt="Storage: R2 and S3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0aac23" alt="License: Apache 2.0"></a>
@@ -12,11 +12,24 @@
 **pgstash** backs up PostgreSQL to Cloudflare R2 or S3 every 30 minutes, and restores it from a terminal UI. Each backup sends only the blocks that changed. Nothing keeps running in between.
 
 > [!IMPORTANT]
-> **Not ready for real data yet.** Scheduled full and incremental backups, `pg_dump`, alerts, restores and the terminal UI work and are tested against PostgreSQL 17, 18 and 19, but nobody has used them in production yet, and there is no release to install. Watch the repository to hear when it lands.
+> **This is an alpha. Don't make it your only backup.** Scheduled full and incremental backups, `pg_dump`, alerts, restores and the terminal UI work and are tested against PostgreSQL 17, 18 and 19, but nobody has used them in production yet. The commands and the storage format can still change.
 
 <p align="center">
   <img src="assets/tui.gif" alt="The terminal UI: the status of two PostgreSQL servers, picking a point in time, restoring it, and the settings" width="88%">
 </p>
+
+## Install
+
+On the Linux machine that runs PostgreSQL, in Docker or not:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ankasoft/pgstash/main/install.sh | sudo sh
+sudo pgstash
+```
+
+The first line installs one program and an example configuration, and the second opens the setup. Nothing is backed up before you finish it. Run the first line again to upgrade. To read [the script](install.sh) before it runs, download it first.
+
+Create your keys on another computer, with `age-keygen -o key.txt` from [age](https://github.com/FiloSottile/age), or with `pgstash keygen key.txt` on Linux. Keep the private key away from the server. Without it, nobody can open the backups, and neither can you.
 
 ## Why another backup tool?
 
@@ -42,7 +55,7 @@ This is a small synthetic database in a container, measured with PostgreSQL's ow
 
 ## How it compares
 
-| | **pgstash** <br><sub>pre-alpha</sub> | [Databasus](https://github.com/databasus/databasus) | [pgBackRest](https://pgbackrest.org) | [WAL-G](https://github.com/wal-g/wal-g) | [pg_back](https://github.com/orgrim/pg_back) | [dbk](https://github.com/tanzid64/tui-db-manager) |
+| | **pgstash** <br><sub>alpha</sub> | [Databasus](https://github.com/databasus/databasus) | [pgBackRest](https://pgbackrest.org) | [WAL-G](https://github.com/wal-g/wal-g) | [pg_back](https://github.com/orgrim/pg_back) | [dbk](https://github.com/tanzid64/tui-db-manager) |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
 | **Interface** | Terminal UI, CLI | Web UI | CLI | CLI | CLI | Terminal UI, CLI |
 | **Runs without its own always-on service** | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
@@ -53,7 +66,6 @@ This is a small synthetic database in a container, measured with PostgreSQL's ow
 | **Restore** | Pick from a list | Guided steps | Command | Command | Manual, with `pg_restore` | Pick from a list |
 | **Recovery to any second (PITR)** | Later | ✅ | ✅ | ✅ | ❌ | ❌ |
 | **Automatic restore tests** | Later | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Available today** | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 <sub>Taken from each project's documentation in December 2026. ❌ means the feature is not offered, or we found no mention of it there. Something wrong or out of date? Please open an issue.</sub>
 
@@ -61,8 +73,8 @@ This is a small synthetic database in a container, measured with PostgreSQL's ow
 
 - **You can't lose more than a few minutes of data.** Use pgBackRest, WAL-G or Databasus. With pgstash, expect to lose up to 30 to 60 minutes.
 - **You want a web dashboard for many servers.** Use Databasus. pgstash manages only the machine it is installed on.
-- **You run PostgreSQL 16 or older**, or use extra tablespaces. The first release won't support either.
-- **You need backups today.** Every other tool in the table is available now.
+- **You run PostgreSQL 16 or older**, or use extra tablespaces. pgstash supports neither.
+- **You need proven backups today.** pgstash is an alpha. pgBackRest and WAL-G have years of use behind them.
 
 ## How it works
 
@@ -118,7 +130,8 @@ pgstash sends no telemetry.
 - [x] Incremental chain, `pg_dump`, compression choices
 - [x] Scheduling, retention, alerts and a one-line installer
 - [x] Terminal UI
-- [ ] **First release**
+- [x] First alpha release
+- [ ] **First stable release**
 - [ ] Automatic restore tests
 - [ ] Continuous WAL archiving for point-in-time recovery
 - [ ] More places to store backups:
@@ -130,9 +143,9 @@ pgstash sends no telemetry.
 
 Backups are encrypted before upload on every storage type. Protection against deletion depends on the storage: SFTP and FTP have no equivalent of a bucket lock.
 
-## Try the current state
+## Build it yourself
 
-You need Go and Docker. The commands and the storage format can still change.
+You need Go and Docker.
 
 ```sh
 go build -o pgstash ./cmd/pgstash

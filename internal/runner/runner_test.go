@@ -447,11 +447,13 @@ func (s *slow) Read(_ context.Context, class string) (func(context.Context) erro
 	return func(context.Context) error { return nil }, err
 }
 
-func (w *world) ask(class string) {
+func (w *world) ask(class string) (id string) {
 	w.t.Helper()
-	if err := state.Ask(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), class, w.now); err != nil {
+	id, err := state.Ask(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), class, w.now)
+	if err != nil {
 		w.t.Fatal(err)
 	}
+	return id
 }
 
 // Someone asks for a backup in the middle of the day. The timer's pgstash takes
@@ -472,12 +474,11 @@ func TestRequestedBackup(t *testing.T) {
 
 func TestOnlyRequests(t *testing.T) {
 	w := newWorld(t, `dump = "daily"`)
-	if err := w.r.RunAsked(t.Context()); err != nil {
+	if err := w.r.RunAsked(t.Context(), "x"); err != nil {
 		t.Fatal(err)
 	}
 	w.expect("nobody asked")
-	w.ask(repo.ClassDump)
-	w.r.RunAsked(t.Context())
+	w.r.RunAsked(t.Context(), w.ask(repo.ClassDump))
 	w.expect("a dump, but not the full backup that is due", "11 03:00 learn", "11 03:00 dump", "11 03:00 prune")
 }
 
@@ -557,7 +558,7 @@ func TestAddedServer(t *testing.T) {
 // backup: the timer may be off.
 func TestRequestWaitsForTheMachine(t *testing.T) {
 	w := newWorld(t, "")
-	w.ask(repo.ClassFull)
+	id := w.ask(repo.ClassFull)
 	other := fsutil.LockFile{Path: w.r.heavy.Path}
 	if ok, err := other.TryLock(); !ok || err != nil {
 		t.Fatal(ok, err)
@@ -572,7 +573,7 @@ func TestRequestWaitsForTheMachine(t *testing.T) {
 		}
 		return nil, false
 	}
-	if err := w.r.RunAsked(t.Context()); err != nil {
+	if err := w.r.RunAsked(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
 	if waits != 3 || !slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " full") }) {
@@ -583,16 +584,26 @@ func TestRequestWaitsForTheMachine(t *testing.T) {
 // Whoever cancels a waiting request doesn't get the backup later.
 func TestCancelledRequest(t *testing.T) {
 	w := newWorld(t, "")
-	w.ask(repo.ClassFull)
+	id := w.ask(repo.ClassFull)
 	other := fsutil.LockFile{Path: w.r.heavy.Path}
 	other.TryLock()
 	defer other.Unlock()
-	ctx, cancel := context.WithCancel(t.Context())
-	w.r.sleep = func(context.Context, time.Time, <-chan error, func() bool) (error, bool) { cancel(); return nil, false }
-	if err := w.r.RunAsked(ctx); !errors.Is(err, context.Canceled) {
-		t.Errorf("got %v", err)
+	run := func(id string) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		w.r.sleep = func(context.Context, time.Time, <-chan error, func() bool) (error, bool) { cancel(); return nil, false }
+		if err := w.r.RunAsked(ctx, id); !errors.Is(err, context.Canceled) {
+			t.Errorf("got %v", err)
+		}
 	}
+	run(id)
 	if a := w.r.asked(&w.r.cfg.Servers[0]); a != "" {
 		t.Errorf("%s is still requested", a)
+	}
+	// A request that someone else made since then stays.
+	w.ask(repo.ClassFull)
+	run(id)
+	if a := w.r.asked(&w.r.cfg.Servers[0]); a != repo.ClassFull {
+		t.Errorf("the request of someone else is gone")
 	}
 }

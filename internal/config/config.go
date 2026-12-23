@@ -157,6 +157,9 @@ func (c *Config) Check() error {
 	if s.MaxAttempts < 0 {
 		return errors.New("storage.max_attempts must not be negative")
 	}
+	for i, k := range c.Encryption.PublicKeys {
+		c.Encryption.PublicKeys[i] = strings.TrimSpace(k) // backups name the keys, and names are compared
+	}
 	names := map[string]bool{}
 	for i := range c.Servers {
 		sv := &c.Servers[i]

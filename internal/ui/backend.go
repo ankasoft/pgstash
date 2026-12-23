@@ -233,7 +233,8 @@ func (l *local) ask(ctx context.Context, server, class string) error {
 		return err
 	}
 	dir := backup.Dir(c, s)
-	if err := state.Ask(dir, class, time.Now()); err != nil {
+	id, err := state.Ask(dir, class, time.Now())
+	if err != nil {
 		return err
 	}
 	// If the timer is on, its pgstash must do it: during the hours a full backup
@@ -241,10 +242,10 @@ func (l *local) ask(ctx context.Context, server, class string) error {
 	if l.scheduled(ctx) {
 		err = systemd.StartNow(ctx)
 	} else {
-		_, err = job.Start(ctx, job.Spec{Title: "Back up " + server, Args: []string{"run", "--requested", "--config", l.path}, Gentle: true}, nil)
+		_, err = job.Start(ctx, job.Spec{Title: "Back up " + server, Args: []string{"run", "--requested", id, "--config", l.path}, Gentle: true}, nil)
 	}
 	if err != nil {
-		state.Answered(dir)
+		state.Answered(dir, id)
 	}
 	return err
 }
@@ -252,7 +253,9 @@ func (l *local) ask(ctx context.Context, server, class string) error {
 func (l *local) withdraw(server string) {
 	if c, err := l.load(); err == nil {
 		if s, err := c.Server(server); err == nil {
-			state.Answered(backup.Dir(c, s))
+			dir := backup.Dir(c, s)
+			_, id := state.Asked(dir, time.Now())
+			state.Answered(dir, id)
 		}
 	}
 }

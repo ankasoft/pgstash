@@ -24,7 +24,7 @@ import (
 func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
-	asked := fs.Bool("requested", false, "take only the backups that were requested in the terminal UI")
+	asked := fs.String("requested", "", "take only backups that were requested in the terminal UI; `ID` is the request to withdraw if this is cancelled")
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
@@ -38,8 +38,8 @@ func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 	r.Reload = func() (*config.Config, error) { return config.Load(*cfg) }
-	if *asked {
-		return r.RunAsked(ctx)
+	if *asked != "" {
+		return r.RunAsked(ctx, *asked)
 	}
 	return r.Run(ctx)
 }
