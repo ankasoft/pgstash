@@ -73,12 +73,14 @@ main() {
 		echo "Installed $new in $bin"
 	fi
 
-	[ -d "$etc" ] || mkdir -m 700 "$etc"
-	if [ -e "$etc/config.toml" ]; then
+	# shellcheck disable=SC2174 # /etc is there
+	mkdir -p -m 700 "$etc"
+	# noclobber: never write over a configuration, not even a brand-new one.
+	if ! (umask 077 && set -C && cat "$tmp/config.example.toml" >"$etc/config.toml") 2>/dev/null; then
+		[ -e "$etc/config.toml" ] || fail "could not write $etc/config.toml"
 		echo "Kept the configuration in $etc/config.toml"
 		return
 	fi
-	(umask 077 && cp "$tmp/config.example.toml" "$etc/config.toml")
 	cat <<-END
 
 		Next steps:

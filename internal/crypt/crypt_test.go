@@ -32,7 +32,7 @@ func TestKeys(t *testing.T) {
 	if _, err := LoadIdentities(bad); err == nil || strings.Contains(err.Error(), secret[20:40]) {
 		t.Errorf("a damaged private key: %v", err)
 	}
-	for _, keys := range [][]string{nil, {"age1nonsense"}, {pub, pub}} {
+	for _, keys := range [][]string{nil, {"age1nonsense"}, {pub, pub}, {"# mine\n" + pub}} {
 		if _, err := ParseRecipients(keys); err == nil {
 			t.Errorf("accepted %v", keys)
 		}

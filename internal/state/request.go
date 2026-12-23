@@ -83,15 +83,17 @@ func Asked(dir string, now time.Time) (class, id string) {
 }
 
 // Answered removes a request, because the backup starts or isn't wanted anymore.
-// A newer one that has replaced it stays.
-func Answered(dir, id string) {
+// A newer one that has replaced it stays. It returns false if the request was gone
+// already.
+func Answered(dir, id string) bool {
 	l, err := lockRequest(dir)
 	if err != nil {
-		return
+		return false
 	}
 	defer l.Close()
 	var r request
 	if b, err := os.ReadFile(requestFile(dir)); err == nil && json.Unmarshal(b, &r) == nil && r.ID == id {
-		os.Remove(requestFile(dir))
+		return os.Remove(requestFile(dir)) == nil
 	}
+	return false
 }

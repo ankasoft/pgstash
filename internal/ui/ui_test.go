@@ -65,7 +65,10 @@ func (f *fake) ask(_ context.Context, server, class string) error {
 	f.do("ask %s %s", server, class)
 	return nil
 }
-func (f *fake) withdraw(server string) { f.do("withdraw %s", server) }
+func (f *fake) withdraw(server, id string) bool {
+	f.do("withdraw %s %s", server, id)
+	return true
+}
 func (f *fake) programs(context.Context, *repo.Manifest) []program {
 	return f.programs_
 }
@@ -350,9 +353,9 @@ func TestFirstBackup(t *testing.T) {
 
 func TestWithdraw(t *testing.T) {
 	f := newFake()
-	f.over.servers[0].Asked = repo.ClassFull
+	f.over.servers[0].Asked, f.over.servers[0].Request = repo.ClassFull, "r1"
 	d := drive(t, f)
-	d.see("◌ requested").press("w").did("withdraw production")
+	d.see("◌ requested").press("w").did("withdraw production r1")
 }
 
 func TestBackups(t *testing.T) {

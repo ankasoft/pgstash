@@ -585,25 +585,57 @@ func TestRequestWaitsForTheMachine(t *testing.T) {
 func TestCancelledRequest(t *testing.T) {
 	w := newWorld(t, "")
 	id := w.ask(repo.ClassFull)
+	asked := func() string {
+		class, _ := state.Asked(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), w.now)
+		return class
+	}
 	other := fsutil.LockFile{Path: w.r.heavy.Path}
 	other.TryLock()
 	defer other.Unlock()
-	run := func(id string) {
-		t.Helper()
-		ctx, cancel := context.WithCancel(t.Context())
-		w.r.sleep = func(context.Context, time.Time, <-chan error, func() bool) (error, bool) { cancel(); return nil, false }
-		if err := w.r.RunAsked(ctx, id); !errors.Is(err, context.Canceled) {
-			t.Errorf("got %v", err)
-		}
+	ctx, cancel := context.WithCancel(t.Context())
+	sleep := w.r.sleep
+	w.r.sleep = func(context.Context, time.Time, <-chan error, func() bool) (error, bool) { cancel(); return nil, false }
+	if err := w.r.RunAsked(ctx, id); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
 	}
-	run(id)
-	if a := w.r.asked(&w.r.cfg.Servers[0]); a != "" {
+	w.r.sleep = sleep
+	if a := asked(); a != "" {
 		t.Errorf("%s is still requested", a)
 	}
-	// A request that someone else made since then stays.
+	// A request that someone else made since then stays, for whoever takes it.
 	w.ask(repo.ClassFull)
-	run(id)
-	if a := w.r.asked(&w.r.cfg.Servers[0]); a != repo.ClassFull {
+	if err := w.r.RunAsked(t.Context(), id); err != nil {
+		t.Error(err)
+	}
+	if a := asked(); a != repo.ClassFull {
 		t.Errorf("the request of someone else is gone")
+	}
+}
+
+// Whoever is told that a request was withdrawn doesn't get the backup, no matter
+// when it happens.
+func TestWithdrawnAtAnyMoment(t *testing.T) {
+	results := map[bool]int{}
+	for moment := 1; moment <= 40; moment++ {
+		w := newWorld(t, "")
+		id := w.ask(repo.ClassDump)
+		calls, withdrawn := 0, false
+		w.r.now = func() time.Time {
+			if calls++; calls == moment {
+				withdrawn = state.Answered(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), id)
+			}
+			return w.now
+		}
+		if err := w.r.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		took := slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " dump") })
+		if took == withdrawn {
+			t.Errorf("moment %d: withdrawn %v, but dump taken %v", moment, withdrawn, took)
+		}
+		results[withdrawn]++
+	}
+	if len(results) != 2 {
+		t.Errorf("tested only one side: %v", results)
 	}
 }

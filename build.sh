@@ -14,6 +14,8 @@ cp config.example.toml dist/
 	printf 'pgstash contains the following software.\n\n==== Go ====\n\n'
 	goroot=$(go env GOROOT)
 	cat "$goroot/LICENSE" 2>/dev/null || cat "$goroot/../LICENSE" # Homebrew moves it
+	printf '\n==== Tables from Unicode, in Go and other modules ====\n\n'
+	cat docs/unicode-license.txt
 	packages=$(for arch in amd64 arm64; do
 		# shellcheck disable=SC2016 # Go expands it
 		GOOS=linux GOARCH=$arch go list -deps -f '{{$p := .}}{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}} {{.Dir}} {{$p.Dir}}{{end}}{{end}}' ./cmd/pgstash

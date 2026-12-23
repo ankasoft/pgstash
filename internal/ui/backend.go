@@ -40,7 +40,7 @@ type backend interface {
 	list(ctx context.Context, c *config.Config, server string) (*listing, error)
 
 	ask(ctx context.Context, server, class string) error
-	withdraw(server string)
+	withdraw(server, id string) bool
 
 	programs(ctx context.Context, m *repo.Manifest) []program
 	keyFits(key string, chain []*repo.Manifest) error
@@ -250,14 +250,13 @@ func (l *local) ask(ctx context.Context, server, class string) error {
 	return err
 }
 
-func (l *local) withdraw(server string) {
+func (l *local) withdraw(server, id string) bool {
 	if c, err := l.load(); err == nil {
 		if s, err := c.Server(server); err == nil {
-			dir := backup.Dir(c, s)
-			_, id := state.Asked(dir, time.Now())
-			state.Answered(dir, id)
+			return state.Answered(backup.Dir(c, s), id)
 		}
 	}
+	return false
 }
 
 // binDirs are where packages put the programs. %d is the major version.

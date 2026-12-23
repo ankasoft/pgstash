@@ -86,8 +86,8 @@ type Runner struct {
 	log     *slog.Logger
 	notify  sender
 
-	heavy     fsutil.LockFile // only one full backup or dump is read at a time on this machine
-	askedOnly bool
+	heavy fsutil.LockFile // only one full backup or dump is read at a time on this machine
+	only  string          // take just this request, by its ID
 
 	// Reload reads the configuration again. It is called now and then while a run
 	// goes on, to find servers that were added. Optional.
@@ -151,9 +151,17 @@ func (r *Runner) tryHeavy() bool {
 	return ok
 }
 
-// asked returns the class of the backup that someone requested.
+// request returns the class and the ID of a requested backup that this run takes.
+func (r *Runner) request(s *config.Server) (class, id string) {
+	class, id = state.Asked(backup.Dir(r.cfg, s), r.now())
+	if r.only != "" && r.only != id {
+		return "", ""
+	}
+	return class, id
+}
+
 func (r *Runner) asked(s *config.Server) string {
-	class, _ := state.Asked(backup.Dir(r.cfg, s), r.now())
+	class, _ := r.request(s)
 	return class
 }
 
@@ -183,11 +191,10 @@ func (c *crowd) join() bool {
 	return true
 }
 
-// RunAsked takes only the backups that someone asked for. While a full one is
-// being uploaded, small ones are taken as scheduled, because the timer can't.
-// id is the request this run was started for.
+// RunAsked takes only the backup that was requested with this ID. While a full one
+// is being uploaded, small ones are taken as scheduled, because the timer can't.
 func (r *Runner) RunAsked(ctx context.Context, id string) error {
-	r.askedOnly = true
+	r.only = id
 	err := r.Run(ctx)
 	if ctx.Err() == nil {
 		return err
@@ -214,7 +221,7 @@ func (r *Runner) Run(ctx context.Context) error {
 					mu.Lock()
 					errs[s.Name] = fmt.Errorf("%s: %w", s.Name, err) // the last one is enough
 					mu.Unlock()
-				} else if r.askedOnly && r.asked(s) != "" && ctx.Err() == nil {
+				} else if r.only != "" && r.asked(s) != "" && ctx.Err() == nil {
 					// Something else is being read. The timer may be off, so
 					// nobody would take care of the request later.
 					if !told {
@@ -261,7 +268,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 		}
 	}
-	if r.Reload != nil && !r.askedOnly && len(known) > 0 {
+	if r.Reload != nil && r.only == "" && len(known) > 0 {
 		wg.Go(func() {
 			for {
 				if _, over := r.sleep(ctx, r.now().Add(30*time.Second), all.empty, func() bool { return false }); over {
@@ -280,7 +287,7 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) server(ctx context.Context, s *config.Server) error {
-	if r.askedOnly && r.asked(s) == "" {
+	if r.only != "" && r.asked(s) == "" {
 		return nil
 	}
 	x, st, err := r.open(s)
@@ -343,13 +350,14 @@ func (w *work) loop(ctx context.Context) {
 		// scheduled returns what is due. In a run for requests that is nothing,
 		// except while the timer can't do its work because of us.
 		scheduled := func() string {
-			if w.askedOnly && w.upload == nil {
+			if w.only != "" && w.upload == nil {
 				return ""
 			}
 			return w.server.Schedule().Physical(w.now(), h)
 		}
-		asked, id := state.Asked(backup.Dir(w.cfg, w.server), w.now())
-		answered := func() { state.Answered(backup.Dir(w.cfg, w.server), id) }
+		asked, id := w.request(w.server)
+		// answered returns false if it was withdrawn or replaced just now.
+		answered := func() bool { return state.Answered(backup.Dir(w.cfg, w.server), id) }
 		class := scheduled()
 		if asked == repo.ClassFull && w.upload != nil {
 			answered() // it is under way
@@ -364,21 +372,23 @@ func (w *work) loop(ctx context.Context) {
 			class = scheduled()
 		}
 		if class != "" {
-			busy = true
-			if class == asked {
-				answered()
+			if class != asked || answered() {
+				busy = true
+				w.physical(ctx, class)
+			} else if class == repo.ClassFull {
+				w.heavy.Unlock()
 			}
-			w.physical(ctx, class)
 		}
-		dump := asked == repo.ClassDump || (!w.askedOnly && w.server.Schedule().DumpDue(w.now(), w.state.History()))
+		dump := asked == repo.ClassDump || (w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History()))
 		if ctx.Err() == nil && dump && w.tryHeavy() {
-			busy = true
-			if asked == repo.ClassDump {
-				answered()
+			if asked != repo.ClassDump || answered() {
+				busy = true
+				err := w.x.Dump(ctx)
+				w.heavy.Unlock()
+				w.finish(ctx, repo.ClassDump, err)
+			} else {
+				w.heavy.Unlock()
 			}
-			err := w.x.Dump(ctx)
-			w.heavy.Unlock()
-			w.finish(ctx, repo.ClassDump, err)
 		}
 		// Also after a failure: failed uploads leave something behind.
 		if ctx.Err() == nil && busy && !w.prunedLately() {
@@ -536,6 +546,7 @@ type Report struct {
 	Last     map[string]state.Backup
 	Running  map[string]time.Time // since when, by class
 	Asked    string               // the class of a requested backup that has not started
+	Request  string               // its ID
 	Problems []string
 	Next     time.Time
 	Healthy  bool
@@ -545,7 +556,7 @@ type Report struct {
 func Status(c *config.Config, s *config.Server, now time.Time) Report {
 	st := state.Load(backup.Dir(c, s))
 	r := Report{Last: st.Published, Running: st.Running, Next: s.Schedule().Next(now, st.History())}
-	r.Asked, _ = state.Asked(backup.Dir(c, s), now)
+	r.Asked, r.Request = state.Asked(backup.Dir(c, s), now)
 	add := func(format string, a ...any) { r.Problems = append(r.Problems, fmt.Sprintf(format, a...)) }
 	var last time.Time
 	for class, b := range st.Published {

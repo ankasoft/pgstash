@@ -24,7 +24,7 @@ import (
 func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
-	asked := fs.String("requested", "", "take only backups that were requested in the terminal UI; `ID` is the request to withdraw if this is cancelled")
+	asked := fs.String("requested", "", "take only the backup that was requested in the terminal UI with this `ID`")
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}

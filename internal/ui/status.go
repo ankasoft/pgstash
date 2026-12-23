@@ -85,8 +85,11 @@ func (s *statusScreen) update(a *app, msg tea.Msg) tea.Cmd {
 		return a.load(cur.name)
 	case "w":
 		if cur.Asked != "" {
-			a.be.withdraw(cur.name)
-			a.say("The request was withdrawn.")
+			if a.be.withdraw(cur.name, cur.Request) {
+				a.say("The request was withdrawn.")
+			} else {
+				a.say("Too late: the backup has started, or someone else asked for another one.")
+			}
 			return a.look()
 		}
 	}

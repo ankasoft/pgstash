@@ -26,6 +26,10 @@ func ParseRecipients(keys []string) ([]age.Recipient, error) {
 			// Never echo the value: it is a private key.
 			return nil, errors.New("a private key was given where a public key is expected; remove it from the configuration")
 		}
+		if strings.ContainsAny(k, " \t\r\n") {
+			// Backups name the keys that open them, exactly as they are here.
+			return nil, fmt.Errorf("public key %q: give every key on its own, without comments", k)
+		}
 		if seen[k] {
 			return nil, fmt.Errorf("public key %s is listed twice", k)
 		}
