@@ -210,7 +210,7 @@ func (r *Runner) RunAsked(ctx context.Context, id string) error {
 		}
 	}
 	if ctx.Err() == nil && err == nil && !r.took.Load() {
-		r.log.Info("this run took no backup: the request was withdrawn, or replaced by a newer one")
+		r.log.Info("this run took no backup: its request was withdrawn, replaced or already taken care of")
 	}
 	return errors.Join(err, ctx.Err())
 }
@@ -397,8 +397,8 @@ func (w *work) loop(ctx context.Context) {
 				h.Read[class] = w.now()
 				class = scheduled()
 			}
-			if asked != "" && asked == class {
-				claim(id) // this is it; don't take it twice
+			if now, id := w.request(w.server); now != "" && now == class {
+				claim(id) // this is it, also if it came just now; don't take it twice
 			}
 		}
 		if class != "" {

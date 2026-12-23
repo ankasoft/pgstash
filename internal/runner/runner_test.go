@@ -329,7 +329,11 @@ func TestOtherServersGoOnDuringAnUpload(t *testing.T) {
 	var once sync.Once
 	r.open = func(s *config.Server) (session, *state.State, error) {
 		if s.Name != "prod" {
-			<-uploading // or it may be the one with the full backup first
+			select { // or it may be the one with the full backup first
+			case <-uploading:
+			case <-time.After(20 * time.Second):
+				t.Error("the first server didn't start")
+			}
 		}
 		dir := backup.Dir(r.cfg, s)
 		os.MkdirAll(dir, 0o700)
