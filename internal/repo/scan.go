@@ -42,6 +42,24 @@ type Scan struct {
 	objects map[Ref][]store.Object
 }
 
+// Servers returns the names of all servers that have something in storage.
+func (r *Repo) Servers(ctx context.Context) ([]string, error) {
+	var out []string
+	for _, class := range append(slices.Clone(Classes), ClassDump) {
+		names, err := r.Store.Folders(ctx, r.Prefix+class+"/")
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range names {
+			if ValidServerName(n) && !slices.Contains(out, n) {
+				out = append(out, n)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 // List returns the published backups of a server that can be restored, oldest
 // first. Backups with an unreadable manifest or an incomplete chain are reported
 // separately so that one bad object can't hide the rest.

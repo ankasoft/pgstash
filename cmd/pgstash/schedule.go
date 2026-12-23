@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,10 +14,8 @@ import (
 	"github.com/ankasoft/pgstash/internal/backup"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/fsutil"
-	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/runner"
-	"github.com/ankasoft/pgstash/internal/store"
 	"github.com/ankasoft/pgstash/internal/systemd"
 )
 
@@ -26,6 +23,7 @@ import (
 func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
+	asked := fs.Bool("requested", false, "take only the backups that were requested in the terminal UI")
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
@@ -36,6 +34,9 @@ func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	r, err := runner.New(c, version, log)
 	if err != nil {
 		return err
+	}
+	if *asked {
+		return r.RunAsked(ctx)
 	}
 	return r.Run(ctx)
 }
@@ -199,41 +200,4 @@ func prune(ctx context.Context, args []string, log *slog.Logger) error {
 		fmt.Printf("Storage refused to delete %d. That is normal while a bucket lock protects them.\n", res.Refused)
 	}
 	return nil
-}
-
-// checkLocks finds out which classes a bucket lock protects, by trying to delete
-// a small object from each.
-func checkLocks(ctx context.Context, r *repo.Repo, s *config.Server) (protected, open []string, err error) {
-	for _, class := range append(append([]string{}, repo.Classes...), repo.ClassDump) {
-		key := r.Prefix + class + "/" + s.Name + "/" + repo.NewID(time.Now()) + "/lock-test"
-		w, err := r.Store.Create(ctx, key)
-		if err != nil {
-			return nil, nil, err
-		}
-		if _, err = io.WriteString(w, "pgstash lock test\n"); err == nil {
-			err = w.Commit()
-		}
-		if err != nil {
-			w.Abort()
-			return nil, nil, err
-		}
-		r.Store.Delete(ctx, key)
-		switch _, err := r.Store.Stat(ctx, key); {
-		case err == nil:
-			protected = append(protected, class)
-		case errors.Is(err, store.ErrNotFound):
-			open = append(open, class)
-		default:
-			return nil, nil, err
-		}
-	}
-	return protected, open, nil
-}
-
-func checkNotify(ctx context.Context, n *notify.Notifier) (string, error) {
-	if len(n.Channels()) == 0 {
-		return "", errors.New("no channel is configured")
-	}
-	host, _ := os.Hostname()
-	return " (sent a test message)", n.Send(ctx, notify.Message{Host: host, Status: "test", Text: "pgstash on " + host + "\nThis is a test. Problems with backups will be reported here.", Time: time.Now()})
 }

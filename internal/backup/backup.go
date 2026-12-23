@@ -240,6 +240,9 @@ type Upload struct {
 	work string
 }
 
+// Manifest describes the backup.
+func (u *Upload) Manifest() *repo.Manifest { return u.m }
+
 // Read reads a physical backup from the server. The caller must publish it.
 func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error) {
 	j, err := x.begin(ctx, class)

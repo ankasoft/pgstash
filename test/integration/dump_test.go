@@ -73,7 +73,10 @@ func TestDump(t *testing.T) {
 					continue
 				}
 				ran++
-				if _, err := docker("exec", "--user", "postgres", n, "sh", "-c", strings.ReplaceAll(cmd, to, "/dump")); err != nil {
+				if !strings.Contains(cmd, "-h NEW_HOST -p NEW_PORT") {
+					t.Errorf("this command could reach a live server: %s", cmd)
+				}
+				if _, err := docker("exec", "--user", "postgres", n, "sh", "-c", strings.NewReplacer(to, "/dump", "NEW_HOST", "127.0.0.1", "NEW_PORT", "5432", "NEW_SUPERUSER", "postgres").Replace(cmd)); err != nil {
 					t.Fatal(err)
 				}
 			}

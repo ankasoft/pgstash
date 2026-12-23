@@ -29,6 +29,9 @@ type Store interface {
 	Stat(ctx context.Context, key string) (Object, error)
 	// List returns all objects whose key starts with prefix.
 	List(ctx context.Context, prefix string) ([]Object, error)
+	// Folders returns the distinct parts of keys between prefix and the next
+	// slash.
+	Folders(ctx context.Context, prefix string) ([]string, error)
 	// Delete removes an object.
 	Delete(ctx context.Context, key string) error
 }

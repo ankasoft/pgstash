@@ -34,6 +34,9 @@ type Repo struct {
 	// Empty for none.
 	CacheDir string
 
+	// OnRead is told how many bytes of the content of backups were downloaded.
+	OnRead func(n int)
+
 	retryDelay time.Duration // for tests
 }
 
@@ -390,6 +393,9 @@ func (j *joinReader) read(p []byte) (int, error) {
 			j.h.Write(p[:n])
 			j.off += int64(n)
 			j.resumes = 0
+			if j.r.OnRead != nil {
+				j.r.OnRead(n)
+			}
 			return n, nil // a read error will show up again on the next call
 		}
 		if err != nil {

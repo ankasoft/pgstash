@@ -17,10 +17,11 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/ankasoft/pgstash/internal/backup"
+	verify "github.com/ankasoft/pgstash/internal/check"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/crypt"
 	"github.com/ankasoft/pgstash/internal/fsutil"
+	"github.com/ankasoft/pgstash/internal/job"
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/restore"
@@ -81,6 +82,9 @@ func run(ctx context.Context, args []string) error {
 		return usageError{"no command given"}
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if os.Getenv(job.EnvLog) == "json" {
+		log = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
 	cmd, args := args[0], args[1:]
 	switch cmd {
 	case "keygen":
@@ -101,6 +105,17 @@ func run(ctx context.Context, args []string) error {
 		return status(ctx, args)
 	case "prune":
 		return prune(ctx, args, log)
+	case "job": // started by the terminal UI
+		pos, err := parse(flag.NewFlagSet("job", flag.ContinueOnError), args, 1, 1)
+		if err != nil {
+			return err
+		}
+		return job.Main(ctx, pos[0], func(ctx context.Context, args []string) error {
+			if len(args) == 0 || args[0] != "restore" && args[0] != "run" {
+				return errors.New("this can't be a job")
+			}
+			return run(ctx, args)
+		})
 	case "version":
 		fmt.Println("pgstash", version)
 		return nil
@@ -307,7 +322,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 		for _, d := range res.Databases {
 			fmt.Printf("%s  %s\n", d.File, d.Name)
 		}
-		fmt.Printf("\nNo server was changed. To load everything into a NEW, empty server, run these as its\nsuperuser. An error about the superuser's own role is normal.\n\n")
+		fmt.Printf("\nNo server was changed. To load everything into a NEW, empty server, put its address\nand superuser into these commands. Never use the address of a live server: the\ncommands replace its postgres database. An error about the superuser's own role is\nnormal.\n\n")
 		for _, c := range res.Commands() {
 			fmt.Printf("  %s\n", c)
 		}
@@ -331,8 +346,8 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 	if len(res.Files) > 0 {
 		fmt.Printf("Set aside:       %s\n", strings.Join(res.Files, ", "))
 	}
-	fmt.Printf("Start it with:   %s\n", res.StartCmd)
-	fmt.Println("It then accepts connections only through a socket in /tmp. Review the original\nconfiguration before you let it replace a live server.")
+	fmt.Printf("\nTo look at the data, start the server and connect to it:\n\n  %s\n  %s\n\n", res.Commands[0], res.Commands[1])
+	fmt.Println("It accepts connections only through a socket in /tmp. Review the original\nconfiguration before you let it replace a live server.")
 	return nil
 }
 
@@ -382,125 +397,28 @@ func check(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	failed := 0
-	report := func(what string, err error, note string) {
-		if err != nil {
-			failed++
-			fmt.Printf("FAIL  %s: %v\n", what, err)
-			return
-		}
-		fmt.Printf("ok    %s%s\n", what, note)
-	}
-	_, err = crypt.ParseRecipients(c.Encryption.PublicKeys)
-	note := ""
-	if len(c.Encryption.PublicKeys) == 1 {
-		note = " (only one key; add a recovery key in case you lose it)"
-	}
-	report("encryption keys", err, note)
-	answerSoon(c, 3)
-	r, err := c.Repo()
-	if err == nil {
-		note, err = checkStorage(ctx, r)
-	}
-	report("storage", err, note)
-	reachable := err == nil
-	n, err := c.Notifier()
-	switch {
-	case err != nil:
-		report("notifications", err, "")
-	case *message:
-		note, err := checkNotify(ctx, n)
-		report("notifications", err, note)
-	case len(n.Channels()) == 0:
-		report("notifications", nil, " (none configured: nobody will hear about failed backups)")
-	default:
-		report("notifications", nil, " ("+strings.Join(n.Channels(), ", ")+")")
-	}
-	for i := range c.Servers {
-		s := &c.Servers[i]
-		if len(pos) == 1 && s.Name != pos[0] {
-			continue
-		}
-		note, err := checkServer(ctx, c, s)
-		report("server "+s.Name, err, note)
-		if *locks && reachable {
-			protected, open, err := checkLocks(ctx, r, s)
-			note = " (protected: " + strings.Join(protected, ", ") + ")"
-			if len(protected) == 0 {
-				note = " (none: whoever gets into this machine can delete its backups)"
-			} else if len(open) > 0 {
-				note += ", not protected: " + strings.Join(open, ", ")
-			}
-			report("bucket locks of "+s.Name, err, note)
-		}
-	}
 	if len(pos) == 1 {
 		if _, err := c.Server(pos[0]); err != nil {
 			return err
 		}
 	}
+	answerSoon(c, 3)
+	o := verify.Options{Locks: *locks, Notify: *message}
+	if len(pos) == 1 {
+		o.Server = pos[0]
+	}
+	failed := verify.Run(ctx, c, o, func(r verify.Result) {
+		switch {
+		case r.Err != nil:
+			fmt.Printf("FAIL  %s: %v\n", r.What, r.Err)
+		case r.Note != "":
+			fmt.Printf("ok    %s (%s)\n", r.What, r.Note)
+		default:
+			fmt.Printf("ok    %s\n", r.What)
+		}
+	})
 	if failed > 0 {
 		return fmt.Errorf("%d check(s) failed", failed)
 	}
 	return nil
-}
-
-func checkServer(ctx context.Context, c *config.Config, s *config.Server) (string, error) {
-	t, err := backup.NewTarget(ctx, c, s)
-	if err != nil {
-		return "", err
-	}
-	i, err := pg.Probe(ctx, t.Runner, t.Conn)
-	if err != nil {
-		return "", err
-	}
-	if err := i.Supported(); err != nil {
-		return "", err
-	}
-	note := " (PostgreSQL " + i.Version
-	if !i.DataChecksums {
-		note += ", page checksums are off: damage in the live data can go unnoticed"
-	}
-	if !i.SummarizeWAL {
-		note += ", summarize_wal is off: only full backups are possible"
-	}
-	if i.UnloggedTables > 0 {
-		note += fmt.Sprintf(", %d unlogged table(s) in %s: their content is not backed up", i.UnloggedTables, s.Database)
-	}
-	return note + ")", nil
-}
-
-func checkStorage(ctx context.Context, r *repo.Repo) (string, error) {
-	key := r.Prefix + "check/" + repo.NewID(time.Now())
-	const text = "pgstash storage check\n"
-	w, err := r.Store.Create(ctx, key)
-	if err != nil {
-		return "", err
-	}
-	if _, err = w.Write([]byte(text)); err == nil {
-		err = w.Commit()
-	}
-	if err != nil {
-		w.Abort()
-		return "", err
-	}
-	rc, err := r.Store.Open(ctx, key, 0)
-	if err != nil {
-		return "", err
-	}
-	got, err := io.ReadAll(rc)
-	rc.Close()
-	if err != nil {
-		return "", err
-	}
-	if string(got) != text {
-		return "", errors.New("the test object came back changed")
-	}
-	if _, err := r.Store.List(ctx, r.Prefix+"check/"); err != nil {
-		return "", err
-	}
-	if err := r.Store.Delete(ctx, key); err != nil {
-		return fmt.Sprintf(" (could not delete the test object %s: %v)", key, err), nil
-	}
-	return "", nil
 }

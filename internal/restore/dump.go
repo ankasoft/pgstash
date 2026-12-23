@@ -75,6 +75,8 @@ func fetchDump(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, l
 		return nil, err
 	}
 
+	r, done := reportProgress(r, m.StoredBytes(), log)
+	defer done()
 	res := &DumpResult{Dir: target}
 	err = r.ReadFile(ctx, m, backup.FileIndex, o.Identities, func(rd io.Reader) error {
 		return unpack(rd, ".zst", func(rd io.Reader) error { return json.NewDecoder(rd).Decode(&res.Databases) })
@@ -114,12 +116,18 @@ func fetchDump(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, l
 	return res, os.Rename(data, target)
 }
 
+// NewServer stands for the options that select the server to load a dump into.
+// They are spelled out, because without them the programs would use whatever the
+// shell is set up for, and that may be the live server.
+const NewServer = "-h NEW_HOST -p NEW_PORT -U NEW_SUPERUSER"
+
 // Commands returns the shell commands that load the dump into a new server.
+// NewServer has to be replaced in them.
 func (r *DumpResult) Commands() []string {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-	out := []string{"psql -X -d postgres -f " + quote(filepath.Join(r.Dir, globalsFile))}
+	out := []string{"psql " + NewServer + " -X -d postgres -f " + quote(filepath.Join(r.Dir, globalsFile))}
 	for _, d := range r.Databases {
-		cmd := "pg_restore --create"
+		cmd := "pg_restore " + NewServer + " --create"
 		if d.Name == "postgres" { // every new server has it already
 			cmd += " --clean --if-exists"
 		}

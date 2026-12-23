@@ -53,6 +53,9 @@ type Storage struct {
 	SecretAccessKeyFile string `toml:"secret_access_key_file"`
 	ObjectSizeMB        int64  `toml:"object_size_mb"` // 0 for the default
 	MaxAttempts         int    `toml:"max_attempts"`   // per request, 0 for the default
+
+	// SecretAccessKey is only for a configuration that is still being typed in.
+	SecretAccessKey string `toml:"-"`
 }
 
 // Encryption lists the public keys every backup is encrypted to.
@@ -119,13 +122,14 @@ func Load(path string) (*Config, error) {
 	if u := md.Undecoded(); len(u) > 0 {
 		return nil, fmt.Errorf("%s: unknown setting %q", path, u[0].String())
 	}
-	if err := c.check(); err != nil {
+	if err := c.Check(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &c, nil
 }
 
-func (c *Config) check() error {
+// Check fills in the defaults and says what is wrong.
+func (c *Config) Check() error {
 	s := &c.Storage
 	if s.Bucket == "" {
 		return errors.New("storage.bucket is not set")
@@ -267,6 +271,22 @@ func (s *Server) Retention() retain.Policy {
 	}
 }
 
+// LockDays is how long a bucket lock should protect a class of backups. They are
+// deleted one day after their time is up, so the lock has ended by then.
+func (s *Server) LockDays(class string) int {
+	switch class {
+	case repo.ClassFull:
+		return s.KeepFull
+	case repo.ClassDaily:
+		return s.KeepDaily
+	case repo.ClassHourly4:
+		return s.KeepHourly4
+	case repo.ClassFrequent:
+		return s.KeepFrequent + 1 // so short that every day counts
+	}
+	return s.KeepDump
+}
+
 // Notifier opens the configured notification channels.
 func (c *Config) Notifier() (*notify.Notifier, error) {
 	n := &notify.Notifier{TelegramChat: c.Notify.TelegramChatID}
@@ -302,6 +322,9 @@ func (c *Config) Server(name string) (*Server, error) {
 // Repo opens the configured repository.
 func (c *Config) Repo() (*repo.Repo, error) {
 	id, secret := os.Getenv(EnvAccessKeyID), os.Getenv(EnvSecretAccessKey)
+	if s := c.Storage.SecretAccessKey; s != "" {
+		id, secret = c.Storage.AccessKeyID, s
+	}
 	if id == "" {
 		id = c.Storage.AccessKeyID
 	}

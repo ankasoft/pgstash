@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,10 +48,11 @@ type Options struct {
 
 // Result describes a finished restore.
 type Result struct {
-	Dir      string
-	Files    []string // configuration from the backup that was set aside
-	Report   *Report  // nil if the server was not started
-	StartCmd string
+	Dir    string
+	Files  []string // configuration from the backup that was set aside
+	Report *Report  // nil if the server was not started
+	// Commands start the server and connect to it.
+	Commands []string
 }
 
 // Report counts what was read from the restored server.
@@ -115,6 +117,12 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	defer os.RemoveAll(work) // the finished directory is moved out of it
 
 	data := filepath.Join(work, "data")
+	var total int64
+	for _, m := range chain {
+		total += m.StoredBytes()
+	}
+	r, done := reportProgress(r, total, log)
+	defer done()
 	if err := fetchChain(ctx, r, chain, o, work, data, owner, log); err != nil {
 		return nil, err
 	}
@@ -135,8 +143,20 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	}
 	log.Info("starting the restored server without network and reading all tables")
 	rep, err := tryOut(ctx, o.Runner, data, m, owner)
+	if err != nil && ctx.Err() == nil {
+		// Someone may need this data badly, and the download may have taken hours.
+		os.Remove(filepath.Join(data, "postmaster.pid")) // it was killed
+		kept := target + ".untested"
+		if _, serr := os.Lstat(kept); serr == nil {
+			kept += "-" + repo.NewID(time.Now())
+		}
+		if kerr := errors.Join(writeConfig(data, kept, owner), os.Rename(data, kept)); kerr != nil {
+			return nil, fmt.Errorf("the restored server failed the test: %w. Its files could not be kept: %w", err, kerr)
+		}
+		return nil, &UntestedError{Dir: kept, Commands: startCommands(o.Runner, kept, owner, m.Postgres.Superuser), Err: err}
+	}
 	if err != nil {
-		return nil, fmt.Errorf("every file of the backup is intact, but the restored server failed the test. If it needs an extension at startup, restore with --no-start and start it yourself: %w", err)
+		return nil, err
 	}
 	// The generated files name the directory, which is about to change.
 	if err := writeConfig(data, target, owner); err != nil {
@@ -148,9 +168,69 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	}
 	return &Result{
 		Dir: target, Files: saved, Report: rep,
-		StartCmd: fmt.Sprintf("postgres -D '%s' -c config_file='%s'", target, filepath.Join(target, confFile)),
+		Commands: startCommands(o.Runner, target, owner, m.Postgres.Superuser),
 	}, nil
 }
+
+// startCommands returns the shell commands that start a restored server and connect
+// to it. superuser is the name of its first superuser.
+func startCommands(r pg.Runner, dir string, owner pg.Owner, superuser string) []string {
+	quote := func(s string) string {
+		if !strings.ContainsFunc(s, func(r rune) bool {
+			return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:=@+", r)
+		}) {
+			return s
+		}
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	server := []string{"-D", dir, "-c", "config_file=" + filepath.Join(dir, confFile)}
+	var start, connect []string
+	switch r := r.(type) {
+	case *pg.Docker:
+		start = append([]string{"docker", "run", "-d", "--name", "pgstash-restored", "--network", "none", "--user", fmt.Sprintf("%d:%d", owner.UID, owner.GID),
+			"-v", dir + ":" + dir, "--entrypoint", "postgres", r.Image}, server...)
+		connect = []string{"docker", "exec", "-it", "pgstash-restored", "psql", "-h", "/tmp", "-U", superuser, "postgres"}
+	default:
+		var bin string
+		if n, ok := r.(*pg.Native); ok {
+			bin = n.BinDir
+		}
+		start = append([]string{filepath.Join(bin, "postgres")}, server...)
+		connect = []string{filepath.Join(bin, "psql"), "-h", "/tmp", "-U", superuser, "postgres"}
+		if os.Geteuid() != owner.UID { // only this account may use the socket
+			as := []string{"runuser", "-u", "postgres", "--"}
+			start, connect = append(slices.Clone(as), start...), append(as, connect...)
+		}
+	}
+	var out []string
+	for _, c := range [][]string{start, connect} {
+		for i := range c {
+			c[i] = quote(c[i])
+		}
+		out = append(out, strings.Join(c, " "))
+	}
+	return out
+}
+
+// UntestedError means that every file is intact, but the restored server did not
+// start or some of its data could not be read. The files are kept.
+type UntestedError struct {
+	Dir      string
+	Commands []string
+	Err      error
+}
+
+func (e *UntestedError) Error() string {
+	return fmt.Sprintf(`the restored server failed the test: %v
+
+Every file is as it was when the backup was made, so the files were kept in
+  %s
+If the server only needs an extension at startup, install it, add it to
+shared_preload_libraries in %s, and start the server with
+  %s`, e.Err, e.Dir, filepath.Join(e.Dir, confFile), e.Commands[0])
+}
+
+func (e *UntestedError) Unwrap() error { return e.Err }
 
 // fetchChain downloads every backup of the chain and combines them in data.
 //
@@ -259,17 +339,37 @@ func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
 	return nil
 }
 
+// stagingMark is a file in every working directory. A directory without it was
+// not made by pgstash and is never removed.
+const stagingMark = ".pgstash-restore"
+
 // prepare creates and locks the working directory. Leftovers of a killed
 // restore are removed, but never those of one that is still running.
 func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err error) {
+	busy := errors.New("another restore into this directory is running")
 	if d, err := os.Open(work); err == nil {
+		// Keep the lock until the new directory exists, so that two restores
+		// can't both find the old one abandoned.
+		defer d.Close()
 		err = fsutil.Lock(d)
-		d.Close()
 		if errors.Is(err, fsutil.ErrLocked) {
-			return nil, errors.New("another restore into this directory is running")
+			return nil, busy
 		}
 		if err != nil {
 			return nil, err
+		}
+		mine, err1 := d.Stat()
+		now, err2 := os.Lstat(work)
+		if err := errors.Join(err1, err2); err != nil {
+			return nil, err
+		}
+		if !os.SameFile(mine, now) {
+			return nil, busy
+		}
+		if _, err := os.Lstat(filepath.Join(work, stagingMark)); err != nil {
+			if es, rerr := os.ReadDir(work); rerr != nil || len(es) > 0 {
+				return nil, fmt.Errorf("%s is in the way. pgstash didn't create it, so please move it away yourself", work)
+			}
 		}
 		if err := r.Reap(ctx); err != nil {
 			return nil, err
@@ -288,6 +388,10 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 		return nil, err
 	}
 	if err := fsutil.Lock(d); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(work, stagingMark), nil, 0o600); err != nil {
 		d.Close()
 		return nil, err
 	}

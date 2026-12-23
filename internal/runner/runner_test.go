@@ -14,6 +14,7 @@ import (
 
 	"github.com/ankasoft/pgstash/internal/backup"
 	"github.com/ankasoft/pgstash/internal/config"
+	"github.com/ankasoft/pgstash/internal/fsutil"
 	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/state"
@@ -119,6 +120,7 @@ name = "prod"
 	os.MkdirAll(dir, 0o700)
 	var st *state.State
 	w.r = &Runner{cfg: c, log: slog.New(slog.DiscardHandler), notify: w, now: func() time.Time { return w.now }}
+	w.r.heavy.Path = filepath.Join(w.dir, ".heavy-lock")
 	w.r.open = func(*config.Server) (session, *state.State, error) {
 		st = state.Load(dir)
 		w.last = st
@@ -126,7 +128,7 @@ name = "prod"
 	}
 	w.r.ping = func(context.Context, string) error { return w.do("ping") }
 	var last <-chan error
-	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
+	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
 		if done != last { // the fake upload has ended already, only its time has not come
 			if _, ok := <-done; !ok {
 				return nil, true // nothing is left to do
@@ -316,9 +318,10 @@ func TestOtherServersGoOnDuringAnUpload(t *testing.T) {
 	start, base := time.Now(), w.now
 	const speed = 9000 // 15 minutes take 100 ms
 	r := &Runner{cfg: w.r.cfg, log: w.r.log, notify: &notify.Notifier{}, ping: w.r.ping}
+	r.heavy.Path = filepath.Join(w.dir, ".heavy-lock")
 	r.now = func() time.Time { return base.Add(time.Since(start) * speed) }
-	r.sleep = func(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
-		return sleep(ctx, time.Now().Add(until.Sub(r.now())/speed+time.Millisecond), done)
+	r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
+		return sleep(ctx, time.Now().Add(until.Sub(r.now())/speed+time.Millisecond), done, wake)
 	}
 	var mu sync.Mutex
 	taken := map[string]int{}
@@ -376,9 +379,10 @@ func TestOneHeavyReadAtATime(t *testing.T) {
 	start, base := time.Now(), w.now
 	const speed = 9000 // 15 minutes take 100 ms
 	r := &Runner{cfg: w.r.cfg, log: w.r.log, notify: &notify.Notifier{}}
+	r.heavy.Path = filepath.Join(w.dir, ".heavy-lock")
 	r.now = func() time.Time { return base.Add(time.Since(start) * speed) }
-	r.sleep = func(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
-		return sleep(ctx, time.Now().Add(until.Sub(r.now())/speed+time.Millisecond), done)
+	r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
+		return sleep(ctx, time.Now().Add(until.Sub(r.now())/speed+time.Millisecond), done, wake)
 	}
 	var mu sync.Mutex
 	var log []string
@@ -441,4 +445,65 @@ func (s *slow) Prune(context.Context) error { return nil }
 func (s *slow) Read(_ context.Context, class string) (func(context.Context) error, error) {
 	err := s.read(class)
 	return func(context.Context) error { return nil }, err
+}
+
+func (w *world) ask(class string) {
+	w.t.Helper()
+	if err := state.Ask(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), class, w.now); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// Someone asks for a backup in the middle of the day. The timer's pgstash takes
+// it, and goes on with the small ones while it uploads.
+func TestRequestedBackup(t *testing.T) {
+	w := newWorld(t, "")
+	w.until(time.Date(2026, 1, 11, 12, 0, 0, 0, time.Local))
+	w.log, w.uploads, w.waited = nil, 2, 0
+	w.ask(repo.ClassFull)
+	if err := w.run(); err != nil {
+		t.Fatal(err)
+	}
+	w.expect("a full backup at noon", "11 12:15 full", "11 12:30 frequent", "11 12:45 full published")
+	w.log = nil
+	w.run()
+	w.expect("the request counts once")
+}
+
+func TestOnlyRequests(t *testing.T) {
+	w := newWorld(t, `dump = "daily"`)
+	if err := w.r.RunAsked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	w.expect("nobody asked")
+	w.ask(repo.ClassDump)
+	w.r.RunAsked(t.Context())
+	w.expect("a dump, but not the full backup that is due", "11 03:00 learn", "11 03:00 dump", "11 03:00 prune")
+}
+
+func TestOldRequestIsIgnored(t *testing.T) {
+	w := newWorld(t, "")
+	w.until(time.Date(2026, 1, 11, 6, 0, 0, 0, time.Local))
+	w.ask(repo.ClassFull)
+	w.log, w.now = nil, w.now.Add(13*time.Hour)
+	w.run()
+	w.expect("too old", "11 19:15 hourly4")
+}
+
+// Another pgstash on this machine is reading a full backup.
+func TestRequestWaitsForHeavyLock(t *testing.T) {
+	w := newWorld(t, "")
+	w.until(time.Date(2026, 1, 11, 6, 0, 0, 0, time.Local))
+	other := &fsutil.LockFile{Path: w.r.heavy.Path}
+	if ok, err := other.TryLock(); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	w.ask(repo.ClassFull)
+	w.log, w.now = nil, time.Date(2026, 1, 11, 6, 30, 0, 0, time.Local)
+	w.run()
+	w.expect("only a small backup", "11 06:30 frequent")
+	other.Unlock()
+	w.log = nil
+	w.run()
+	w.expect("now it is possible", "11 06:30 full", "11 06:30 full published")
 }

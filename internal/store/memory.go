@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -111,6 +112,18 @@ func (m *Memory) List(_ context.Context, prefix string) ([]Object, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil
+}
+
+func (m *Memory) Folders(ctx context.Context, prefix string) ([]string, error) {
+	objs, err := m.List(ctx, prefix)
+	var out []string
+	for _, o := range objs {
+		dir, _, ok := strings.Cut(strings.TrimPrefix(o.Key, prefix), "/")
+		if ok && !slices.Contains(out, dir) {
+			out = append(out, dir)
+		}
+	}
+	return out, err
 }
 
 func (m *Memory) Delete(_ context.Context, key string) error {

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/ankasoft/pgstash/internal/backup"
 	"github.com/ankasoft/pgstash/internal/config"
+	"github.com/ankasoft/pgstash/internal/fsutil"
 	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/schedule"
@@ -83,11 +85,12 @@ type Runner struct {
 	log     *slog.Logger
 	notify  sender
 
-	heavy sync.Mutex // only one full backup or dump is read at a time, of all servers
+	heavy     fsutil.LockFile // only one full backup or dump is read at a time on this machine
+	askedOnly bool
 
 	// Replaced in tests.
 	now   func() time.Time
-	sleep func(context.Context, time.Time, <-chan error) (error, bool)
+	sleep func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool)
 	open  func(*config.Server) (session, *state.State, error)
 	ping  func(context.Context, string) error
 }
@@ -99,6 +102,7 @@ func New(c *config.Config, version string, log *slog.Logger) (*Runner, error) {
 		return nil, err
 	}
 	r := &Runner{cfg: c, version: version, log: log, notify: n, now: time.Now, sleep: sleep, ping: notify.Ping}
+	r.heavy.Path = filepath.Join(c.SpoolDir, ".heavy-lock")
 	r.open = func(s *config.Server) (session, *state.State, error) {
 		own := *c // Open changes it, and servers run in parallel
 		x, err := backup.Open(&own, s, version, log.With("server", s.Name))
@@ -110,16 +114,39 @@ func New(c *config.Config, version string, log *slog.Logger) (*Runner, error) {
 	return r, nil
 }
 
-// sleep waits until a time or until done delivers, which it reports.
-func sleep(ctx context.Context, until time.Time, done <-chan error) (error, bool) {
+// sleep waits until a time, until done delivers, which it reports, or until wake
+// returns true.
+func sleep(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
 	t := time.NewTimer(time.Until(until))
 	defer t.Stop()
-	select {
-	case err := <-done:
-		return err, true
-	case <-t.C:
+	look := time.NewTicker(5 * time.Second)
+	defer look.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err, true
+		case <-t.C:
+			return nil, false
+		case <-look.C:
+			if wake() {
+				return nil, false
+			}
+		}
 	}
-	return nil, false
+}
+
+// tryHeavy returns false if a full backup or dump of any server is being read.
+func (r *Runner) tryHeavy() bool {
+	ok, err := r.heavy.TryLock()
+	if err != nil {
+		r.log.Error("could not lock "+r.heavy.Path, "error", err)
+	}
+	return ok
+}
+
+// asked returns the class of the backup that someone requested.
+func (r *Runner) asked(s *config.Server) string {
+	return state.Asked(backup.Dir(r.cfg, s), r.now())
 }
 
 // crowd counts the servers that are being worked on.
@@ -148,6 +175,13 @@ func (c *crowd) join() bool {
 	return true
 }
 
+// RunAsked takes only the backups that someone asked for. While a full one is
+// being uploaded, small ones are taken as scheduled, because the timer can't.
+func (r *Runner) RunAsked(ctx context.Context) error {
+	r.askedOnly = true
+	return r.Run(ctx)
+}
+
 // Run does everything that is due now. It goes on while a full backup of any
 // server is being uploaded: the timer doesn't start a second pgstash, and smaller
 // backups must not wait for it.
@@ -165,7 +199,8 @@ func (r *Runner) Run(ctx context.Context) error {
 					errs[i] = fmt.Errorf("%s: %w", s.Name, err) // the last one is enough
 				}
 				all.leave()
-				if _, over := r.sleep(ctx, schedule.NextTick(r.now()), all.empty); over || !all.join() {
+				wake := func() bool { return r.asked(s) != "" }
+				if _, over := r.sleep(ctx, schedule.NextTick(r.now()), all.empty, wake); over || !all.join() {
 					return
 				}
 			}
@@ -176,6 +211,9 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) server(ctx context.Context, s *config.Server) error {
+	if r.askedOnly && r.asked(s) == "" {
+		return nil
+	}
 	x, st, err := r.open(s)
 	if errors.Is(err, backup.ErrRunning) {
 		r.log.Info("another pgstash is working on this server", "server", s.Name)
@@ -233,18 +271,40 @@ func (w *work) loop(ctx context.Context) {
 		if w.upload != nil {
 			h.Read[repo.ClassFull] = w.now() // one at a time, even if it takes days
 		}
-		class := w.server.Schedule().Physical(w.now(), h)
-		if class == repo.ClassFull && !w.heavy.TryLock() {
-			// Later tonight. A small backup doesn't have to wait.
+		// scheduled returns what is due. In a run for requests that is nothing,
+		// except while the timer can't do its work because of us.
+		scheduled := func() string {
+			if w.askedOnly && w.upload == nil {
+				return ""
+			}
+			return w.server.Schedule().Physical(w.now(), h)
+		}
+		asked, class := w.asked(w.server), scheduled()
+		if asked == repo.ClassFull && w.upload != nil {
+			w.answered() // it is under way
+			asked = ""
+		}
+		if asked != "" && asked != repo.ClassDump {
+			class = asked
+		}
+		if class == repo.ClassFull && !w.tryHeavy() {
+			// Later. A small backup doesn't have to wait.
 			h.Read[class] = w.now()
-			class = w.server.Schedule().Physical(w.now(), h)
+			class = scheduled()
 		}
 		if class != "" {
 			busy = true
+			if class == asked {
+				w.answered()
+			}
 			w.physical(ctx, class)
 		}
-		if ctx.Err() == nil && w.server.Schedule().DumpDue(w.now(), w.state.History()) && w.heavy.TryLock() {
+		dump := asked == repo.ClassDump || (!w.askedOnly && w.server.Schedule().DumpDue(w.now(), w.state.History()))
+		if ctx.Err() == nil && dump && w.tryHeavy() {
 			busy = true
+			if asked == repo.ClassDump {
+				w.answered()
+			}
 			err := w.x.Dump(ctx)
 			w.heavy.Unlock()
 			w.finish(ctx, repo.ClassDump, err)
@@ -256,12 +316,15 @@ func (w *work) loop(ctx context.Context) {
 		if w.upload == nil {
 			return
 		}
-		if err, done := w.sleep(ctx, schedule.NextTick(w.now()), w.upload); done {
+		wake := func() bool { return w.asked(w.server) != "" }
+		if err, done := w.sleep(ctx, schedule.NextTick(w.now()), w.upload, wake); done {
 			w.upload = nil
 			w.finish(ctx, repo.ClassFull, err)
 		}
 	}
 }
+
+func (w *work) answered() { state.Answered(backup.Dir(w.cfg, w.server)) }
 
 func (w *work) prunedLately() bool {
 	ago := w.now().Sub(w.state.LastPrune())
@@ -365,7 +428,7 @@ func Backup(ctx context.Context, c *config.Config, s *config.Server, class, vers
 	if err := x.Learn(ctx); err != nil {
 		return nil, err
 	}
-	m, err := x.Take(ctx, class)
+	m, err := take(ctx, r, x, class)
 	x.State.Ended(class)
 	if err != nil {
 		return nil, err
@@ -375,9 +438,32 @@ func Backup(ctx context.Context, c *config.Config, s *config.Server, class, vers
 	return m, nil
 }
 
+func take(ctx context.Context, r *Runner, x *backup.Session, class string) (*repo.Manifest, error) {
+	if class != repo.ClassFull && class != repo.ClassDump {
+		return x.Take(ctx, class)
+	}
+	if ok, err := r.heavy.TryLock(); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, errors.New("a full backup or dump is being read on this machine. Two at once would be too much for it, so try again later")
+	}
+	if class == repo.ClassDump {
+		defer r.heavy.Unlock()
+		return x.Take(ctx, class)
+	}
+	u, err := x.Read(ctx, class)
+	r.heavy.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return u.Manifest(), u.Publish(ctx)
+}
+
 // Report describes a server from what this machine remembers.
 type Report struct {
 	Last     map[string]state.Backup
+	Running  map[string]time.Time // since when, by class
+	Asked    string               // the class of a requested backup that has not started
 	Problems []string
 	Next     time.Time
 	Healthy  bool
@@ -386,7 +472,7 @@ type Report struct {
 // Status reads the saved state of a server.
 func Status(c *config.Config, s *config.Server, now time.Time) Report {
 	st := state.Load(backup.Dir(c, s))
-	r := Report{Last: st.Published, Next: s.Schedule().Next(now, st.History())}
+	r := Report{Last: st.Published, Running: st.Running, Asked: state.Asked(backup.Dir(c, s), now), Next: s.Schedule().Next(now, st.History())}
 	add := func(format string, a ...any) { r.Problems = append(r.Problems, fmt.Sprintf(format, a...)) }
 	var last time.Time
 	for class, b := range st.Published {

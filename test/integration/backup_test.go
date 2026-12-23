@@ -75,12 +75,27 @@ func TestRestoreWithDocker(t *testing.T) {
 	if !strings.Contains(out, "without errors") {
 		t.Fatal(out)
 	}
+	restored := out
 	if b, err := os.ReadFile(filepath.Join(to, "PG_VERSION")); err != nil || strings.TrimSpace(string(b)) != "18" {
 		t.Fatalf("%q %v", b, err)
 	}
 	out = s.pgstash("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", to+"-files", "--docker-image", "postgres:18", "--min-free-gb", "0.5", "--no-start")
 	if _, err := os.Stat(filepath.Join(to+"-files", "postgresql.auto.conf")); err != nil || !strings.Contains(out, "not started") {
 		t.Fatalf("--no-start: %v\n%s", err, out)
+	}
+	// The printed commands start the copy.
+	var cmds []string
+	for line := range strings.Lines(restored) {
+		if c := strings.TrimSpace(line); strings.HasPrefix(c, "docker ") {
+			cmds = append(cmds, strings.NewReplacer("pgstash-restored", s.container+"-copy", " -it ", " ").Replace(c))
+		}
+	}
+	t.Cleanup(func() { docker("rm", "-f", "-v", s.container+"-copy") })
+	if len(cmds) != 2 {
+		t.Fatal(restored)
+	}
+	if out, errs, err := command(time.Minute, "sh", "-c", cmds[0]+" && for i in $(seq 100); do "+cmds[1]+" -Atc 'select sum(abalance) from pgbench_accounts' && break; sleep 0.2; done"); err != nil || !strings.HasSuffix(out, "70000") {
+		t.Errorf("the printed commands: %s %s %v", out, errs, err)
 	}
 	if _, err := s.try("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", to, "--docker-image", "postgres:18"); err == nil || !strings.Contains(err.Error(), "is not empty") {
 		t.Fatalf("restoring over existing data: %v", err)
@@ -387,4 +402,35 @@ func TestNativeBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "the server to be idle", idle)
+}
+
+// Without checksums, a page that was damaged on the original server gets into the
+// backup unnoticed. The restore finds it, but doesn't throw away the rest.
+func TestUntestedDataIsKept(t *testing.T) {
+	t.Parallel()
+	s := newServer(t, "postgres:17", 1) // no checksums by default
+	file := s.sql("select pg_relation_filepath('pgbench_accounts')")
+	s.sql("checkpoint")
+	mustDocker(t, "stop", s.container)
+	mustDocker(t, "start", s.container)
+	eventually(t, "PostgreSQL", func() bool {
+		_, err := docker("exec", s.container, "psql", "-U", "postgres", "-c", "select 1")
+		return err == nil
+	})
+	mustDocker(t, "exec", s.container, "sh", "-c", "yes damaged | dd of=\"$PGDATA/"+file+"\" bs=8192 seek=20 count=1 conv=notrunc iflag=fullblock")
+	s.backup()
+	to := filepath.Join(s.dir, "restored")
+	_, err := s.try("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", to, "--docker-image", "postgres:17", "--min-free-gb", "0.5")
+	if err == nil || !strings.Contains(err.Error(), "invalid page") || !strings.Contains(err.Error(), "restored.untested") {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(to); err == nil {
+		t.Error("the untested data looks like a good restore")
+	}
+	if _, err := os.Stat(filepath.Join(to+".untested", "PG_VERSION")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(to + ".pgstash-partial"); err == nil {
+		t.Error("the working directory is still there")
+	}
 }

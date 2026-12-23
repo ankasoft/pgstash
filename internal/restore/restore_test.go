@@ -3,6 +3,7 @@ package restore
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -153,5 +154,39 @@ func TestUnpack(t *testing.T) {
 	}
 	if err := unpack(strings.NewReader(""), ".xz", nil); err == nil {
 		t.Error("an unknown format was accepted")
+	}
+}
+
+type idle struct{ pg.Runner }
+
+func (idle) Reap(context.Context) error { return nil }
+
+func TestWorkingDirectory(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "data.pgstash-partial")
+	os.Mkdir(work, 0o700)
+	os.WriteFile(filepath.Join(work, "precious"), nil, 0o600)
+	if _, err := prepare(t.Context(), work, idle{}); err == nil {
+		t.Fatal("someone else's directory was taken")
+	}
+	if _, err := os.Stat(filepath.Join(work, "precious")); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(work, "precious"))
+	unlock, err := prepare(t.Context(), work, idle{}) // empty
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepare(t.Context(), work, idle{}); err == nil {
+		t.Error("two restores into the same directory")
+	}
+	unlock() // as if it was killed
+	os.WriteFile(filepath.Join(work, "leftover"), nil, 0o600)
+	unlock, err = prepare(t.Context(), work, idle{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, err := os.Stat(filepath.Join(work, "leftover")); err == nil {
+		t.Error("the leftovers are still there")
 	}
 }

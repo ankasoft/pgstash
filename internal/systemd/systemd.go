@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -19,6 +20,34 @@ const (
 
 // Dir is where the units go.
 var Dir = "/etc/systemd/system"
+
+var (
+	stopping = []string{"KillMode=mixed", "TimeoutStopSec=60"}
+	gentle   = []string{"Nice=10", "CPUWeight=20", "IOWeight=20", "IOSchedulingClass=best-effort", "IOSchedulingPriority=7", "OOMScoreAdjust=500"}
+)
+
+// Launch starts a program as a temporary service, so that it doesn't end with
+// the session it was started from.
+func Launch(ctx context.Context, unit string, giveWay bool, command ...string) error {
+	args := []string{"--quiet", "--collect", "--unit=" + unit, "--property=Type=exec"}
+	set := slices.Clone(stopping)
+	if giveWay {
+		set = append(set, gentle...)
+	}
+	for _, p := range set {
+		args = append(args, "--property="+p)
+	}
+	args = append(append(args, "--"), command...)
+	out, err := exec.CommandContext(ctx, "systemd-run", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemd-run: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// StartNow starts what the timer starts, without waiting for the result. It does
+// nothing if that is running already.
+func StartNow(ctx context.Context) error { return systemctl(ctx, "start", "--no-block", service) }
 
 // Units returns the content of both files. The service gives way to everything
 // else on the machine: it only gets processor time and disk access that others
@@ -42,14 +71,7 @@ After=network-online.target docker.service postgresql.service
 Type=oneshot
 ExecStart=` + exe + ` run --config ` + config + `
 # Only pgstash gets the signal, and stops its programs in order.
-KillMode=mixed
-TimeoutStopSec=60
-Nice=10
-CPUWeight=20
-IOWeight=20
-IOSchedulingClass=best-effort
-IOSchedulingPriority=7
-OOMScoreAdjust=500
+` + strings.Join(append(slices.Clone(stopping), gentle...), "\n") + `
 ProtectSystem=full
 `,
 		timer: `# Written by "pgstash schedule on".

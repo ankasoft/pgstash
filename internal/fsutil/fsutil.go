@@ -58,8 +58,14 @@ var ErrLocked = errors.New("locked by another process")
 
 // Lock takes an exclusive lock on f. It is released when f is closed, also
 // when the process is killed.
-func Lock(f *os.File) error {
-	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+func Lock(f *os.File) error { return lock(f, unix.LOCK_EX) }
+
+// LockShared only finds out whether someone has an exclusive lock. Several
+// processes can do that at the same time.
+func LockShared(f *os.File) error { return lock(f, unix.LOCK_SH) }
+
+func lock(f *os.File, how int) error {
+	err := unix.Flock(int(f.Fd()), how|unix.LOCK_NB)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return ErrLocked
 	}

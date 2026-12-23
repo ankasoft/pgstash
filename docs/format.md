@@ -182,7 +182,8 @@ damaged blocks.
 
 For a `dump`, decrypt every file with `age` and load `globals.sql` with `psql`. Then
 load the databases with `pg_restore --create -d template1`, using the same or a
-newer PostgreSQL version.
+newer PostgreSQL version. Always name the new server with `-h`, `-p` and `-U`. Without
+them, the programs may connect to a live one.
 
 Before you start PostgreSQL on a restored data directory, read its `postgresql.conf` and
 `postgresql.auto.conf`. They come from the original server and may point to

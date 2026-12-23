@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -286,6 +287,28 @@ func (s *S3) List(ctx context.Context, prefix string) ([]Object, error) {
 		}
 	}
 	return out, nil
+}
+
+func (s *S3) Folders(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix, Delimiter: aws.String("/")})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range page.CommonPrefixes {
+			out = append(out, strings.TrimSuffix(strings.TrimPrefix(aws.ToString(c.Prefix), prefix), "/"))
+		}
+	}
+	return out, nil
+}
+
+// Refused reports whether storage understood a request but doesn't allow it, for
+// example because the object is locked or the key lacks a permission.
+func Refused(err error) bool {
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && (re.HTTPStatusCode() == http.StatusForbidden || re.HTTPStatusCode() == http.StatusConflict)
 }
 
 func (s *S3) Delete(ctx context.Context, key string) error {
