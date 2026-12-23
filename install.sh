@@ -36,9 +36,9 @@ main() {
 		url=https://github.com/$repo/releases/latest/download
 	fi
 
-	staged=
+	staged='' conf=''
 	tmp=$(mktemp -d)
-	trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
+	trap 'rm -rf "$tmp"; rm -f ${staged:+"$staged"} ${conf:+"$conf"}' EXIT
 	trap 'exit 1' HUP INT TERM
 
 	echo "Downloading $file"
@@ -75,8 +75,10 @@ main() {
 
 	# shellcheck disable=SC2174 # /etc is there
 	mkdir -p -m 700 "$etc"
-	# noclobber: never write over a configuration, not even a brand-new one.
-	if ! (umask 077 && set -C && cat "$tmp/config.example.toml" >"$etc/config.toml") 2>/dev/null; then
+	conf=$(mktemp "$etc/.config.XXXXXX")
+	cat "$tmp/config.example.toml" >"$conf" # stays private; with cp, it does not on Alpine
+	# Unlike mv, ln never replaces a configuration, not even a brand-new one.
+	if ! ln "$conf" "$etc/config.toml" 2>/dev/null; then
 		[ -e "$etc/config.toml" ] || fail "could not write $etc/config.toml"
 		echo "Kept the configuration in $etc/config.toml"
 		return

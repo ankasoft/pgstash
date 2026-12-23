@@ -639,3 +639,40 @@ func TestWithdrawnAtAnyMoment(t *testing.T) {
 		t.Errorf("tested only one side: %v", results)
 	}
 }
+
+// Withdrawing a request doesn't take away the same backup that is due anyway.
+func TestWithdrawnButDue(t *testing.T) {
+	for _, class := range []string{repo.ClassFull, repo.ClassDump} {
+		for moment := 1; moment <= 10; moment++ {
+			w := newWorld(t, `dump = "daily"`)
+			id := w.ask(class)
+			calls := 0
+			w.r.now = func() time.Time {
+				if calls++; calls == moment {
+					state.Answered(backup.Dir(w.r.cfg, &w.r.cfg.Servers[0]), id)
+				}
+				return w.now
+			}
+			w.run()
+			if n := len(slices.DeleteFunc(slices.Clone(w.log), func(l string) bool { return !strings.HasSuffix(l, "11 03:00 "+class) })); n != 1 {
+				t.Errorf("%s, moment %d: taken %d times at once: %q", class, moment, n, w.log)
+			}
+		}
+	}
+}
+
+// A request that got too old while it waited is a failure, not a success.
+func TestWaitedTooLong(t *testing.T) {
+	w := newWorld(t, "")
+	id := w.ask(repo.ClassFull)
+	other := fsutil.LockFile{Path: w.r.heavy.Path}
+	other.TryLock()
+	defer other.Unlock()
+	w.r.sleep = func(_ context.Context, until time.Time, done <-chan error, _ func() bool) (error, bool) {
+		w.now = w.now.Add(time.Hour)
+		return nil, done != nil
+	}
+	if err := w.r.RunAsked(t.Context(), id); err == nil || !strings.Contains(err.Error(), "not taken") {
+		t.Errorf("got %v", err)
+	}
+}

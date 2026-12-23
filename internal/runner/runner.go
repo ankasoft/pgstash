@@ -196,11 +196,12 @@ func (c *crowd) join() bool {
 func (r *Runner) RunAsked(ctx context.Context, id string) error {
 	r.only = id
 	err := r.Run(ctx)
-	if ctx.Err() == nil {
-		return err
-	}
-	for i := range r.cfg.Servers { // whoever stopped us doesn't want it later either
-		state.Answered(backup.Dir(r.cfg, &r.cfg.Servers[i]), id)
+	for i := range r.cfg.Servers {
+		// Whoever stopped us doesn't want it later either.
+		s := &r.cfg.Servers[i]
+		if state.Answered(backup.Dir(r.cfg, s), id) && ctx.Err() == nil && err == nil {
+			err = fmt.Errorf("%s: the backup was not taken, because another one was running for too long", s.Name)
+		}
 	}
 	return errors.Join(err, ctx.Err())
 }
@@ -372,16 +373,17 @@ func (w *work) loop(ctx context.Context) {
 			class = scheduled()
 		}
 		if class != "" {
-			if class != asked || answered() {
+			if class != asked || answered() || class == scheduled() {
 				busy = true
 				w.physical(ctx, class)
 			} else if class == repo.ClassFull {
 				w.heavy.Unlock()
 			}
 		}
-		dump := asked == repo.ClassDump || (w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History()))
+		dumpDue := w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History())
+		dump := asked == repo.ClassDump || dumpDue
 		if ctx.Err() == nil && dump && w.tryHeavy() {
-			if asked != repo.ClassDump || answered() {
+			if asked != repo.ClassDump || answered() || dumpDue {
 				busy = true
 				err := w.x.Dump(ctx)
 				w.heavy.Unlock()
