@@ -488,14 +488,24 @@ func fetchSettings(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []ag
 		return nil, err
 	}
 	defer x.close()
-	if err := r.ReadFile(ctx, m, backup.FileSettings, ids, x.untar(settingsDir, path.Ext(backup.FileSettings))); err != nil {
+	// The data directory may itself come from a restore and have one already.
+	name := settingsDir
+	for n := 2; ; n++ {
+		if _, err := x.root.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+			break
+		} else if err != nil {
+			return nil, err
+		}
+		name = fmt.Sprintf("%s-%d", settingsDir, n)
+	}
+	if err := r.ReadFile(ctx, m, backup.FileSettings, ids, x.untar(name, path.Ext(backup.FileSettings))); err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
 		log.Warn("the configuration files from outside the data directory could not be restored. The data is not affected", "error", err)
-		return nil, x.root.RemoveAll(settingsDir)
+		return nil, x.root.RemoveAll(name)
 	}
-	return []string{settingsDir + "/"}, nil
+	return []string{name + "/"}, nil
 }
 
 // setAside renames settings that could connect the copy to production or run

@@ -69,7 +69,17 @@ func (r *Repo) NewWriter(m *Manifest, to []age.Recipient) *Writer {
 }
 
 // AddFile encrypts src and stores it under the given name.
-func (w *Writer) AddFile(ctx context.Context, name string, src io.Reader) (err error) {
+func (w *Writer) AddFile(ctx context.Context, name string, src io.Reader) error {
+	return w.add(ctx, &w.m.Files, name, src)
+}
+
+// AddExtra does the same with a file that nobody needs to restore the data. After an
+// error, the backup can still be published without it.
+func (w *Writer) AddExtra(ctx context.Context, name string, src io.Reader) error {
+	return w.add(ctx, &w.m.Extras, name, src)
+}
+
+func (w *Writer) add(ctx context.Context, files *[]File, name string, src io.Reader) (err error) {
 	size := w.r.ObjectSize
 	if size == 0 {
 		size = DefaultObjectSize
@@ -93,7 +103,7 @@ func (w *Writer) AddFile(ctx context.Context, name string, src io.Reader) (err e
 	if err := s.finish(); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	w.m.Files = append(w.m.Files, File{Name: name, Objects: s.objects})
+	*files = append(*files, File{Name: name, Objects: s.objects})
 	return nil
 }
 

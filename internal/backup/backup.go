@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -328,7 +329,7 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	}
 	conf := ReadSettings(ctx, j.t, info, bm)
 	u.conf = conf.Tar
-	x.note(notes(j.t, info, bm, conf))
+	x.note(notes(info, bm, conf))
 	before, markErr := writeMarker(ctx, j.t, info, m, uploading, published)
 	if parent != nil && !before[markOf(parent.ID)] {
 		return nil, errors.Join(errors.New("the server no longer has its record of the parent backup. It may have been rolled back during this backup, so the result can't be trusted"), markErr)
@@ -379,8 +380,11 @@ func (u *Upload) Publish(ctx context.Context) error {
 		}
 	}
 	if u.conf != nil {
-		if err := addCompressed(ctx, w, FileSettings, bytes.NewReader(u.conf)); err != nil {
-			return err
+		if err := compressed(bytes.NewReader(u.conf), func(r io.Reader) error { return w.AddExtra(ctx, FileSettings, r) }); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			x.log.Warn("the configuration files from outside the data directory could not be stored; the backup goes on without them", "error", err)
 		}
 	}
 	// Before publishing, so that a published backup always has its local copy.

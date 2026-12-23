@@ -325,12 +325,20 @@ func TestOtherServersGoOnDuringAnUpload(t *testing.T) {
 	}
 	var mu sync.Mutex
 	taken := map[string]int{}
+	uploading := make(chan struct{})
+	var once sync.Once
 	r.open = func(s *config.Server) (session, *state.State, error) {
+		if s.Name != "prod" {
+			<-uploading // or it may be the one with the full backup first
+		}
 		dir := backup.Dir(r.cfg, s)
 		os.MkdirAll(dir, 0o700)
 		st := state.Load(dir)
 		x := &quick{fake: fake{st: st}}
 		x.read = func(class string) error {
+			if s.Name == "prod" {
+				once.Do(func() { close(uploading) })
+			}
 			mu.Lock()
 			taken[s.Name+" "+class]++
 			mu.Unlock()
@@ -604,8 +612,8 @@ func TestCancelledRequest(t *testing.T) {
 	}
 	// A request that someone else made since then stays, for whoever takes it.
 	w.ask(repo.ClassFull)
-	if err := w.r.RunAsked(t.Context(), id); err == nil || !strings.Contains(err.Error(), "replaced") {
-		t.Errorf("got %v", err)
+	if err := w.r.RunAsked(t.Context(), id); err != nil {
+		t.Error(err)
 	}
 	if a := asked(); a != repo.ClassFull {
 		t.Errorf("the request of someone else is gone")
@@ -711,5 +719,32 @@ func TestDumpRequestExpires(t *testing.T) {
 	w.run()
 	if slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " dump") }) {
 		t.Errorf("a surprise in the middle of the day: %q", w.log)
+	}
+}
+
+// A full backup was requested and is due as well. It is taken once, whenever the lock of
+// another one becomes free.
+func TestRequestedAndDueIsTakenOnce(t *testing.T) {
+	for moment := 1; moment <= 10; moment++ {
+		w := newWorld(t, "")
+		w.ask(repo.ClassFull)
+		other := fsutil.LockFile{Path: w.r.heavy.Path}
+		if ok, err := other.TryLock(); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		calls := 0
+		w.r.now = func() time.Time {
+			if calls++; calls == moment {
+				other.Unlock()
+			}
+			return w.now
+		}
+		for range 3 {
+			w.run()
+			w.now = w.now.Add(15 * time.Minute)
+		}
+		if n := len(slices.DeleteFunc(slices.Clone(w.log), func(l string) bool { return !strings.HasSuffix(l, " full") })); n != 1 {
+			t.Errorf("moment %d: taken %d times: %q", moment, n, w.log)
+		}
 	}
 }

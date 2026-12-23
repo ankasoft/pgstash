@@ -35,6 +35,7 @@ func ReadServerFile(ctx context.Context, container, name string) ([]byte, error)
 	var out bytes.Buffer
 	var errs tail
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = Environ()
 	cmd.Stdout, cmd.Stderr, cmd.Dir, cmd.WaitDelay = &out, &errs, "/", 5*time.Second
 	if err := cmd.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

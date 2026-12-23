@@ -206,6 +206,50 @@ func TestFailedUploadIsNotPublished(t *testing.T) {
 	}
 }
 
+// A file that nobody needs can be missing, in every way.
+func TestExtras(t *testing.T) {
+	f := newFixture(t)
+	publish := func() {
+		t.Helper()
+		f.m = newManifest()
+		w := f.repo.NewWriter(f.m, []age.Recipient{f.ids[0].Recipient()})
+		if err := w.AddFile(t.Context(), "base.tar.zst", strings.NewReader("data")); err != nil {
+			t.Fatal(err)
+		}
+		w.AddExtra(t.Context(), "config.tar.zst", strings.NewReader("settings"))
+		if err := w.Publish(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usable := func(want int) {
+		t.Helper()
+		if list, bad, err := f.repo.List(t.Context(), "prod"); len(list) != want || len(bad) != 0 || err != nil {
+			t.Errorf("%d backups, %v, %v", len(list), bad, err)
+		}
+		if err := f.repo.CheckObjects(t.Context(), f.m); err != nil {
+			t.Error(err)
+		}
+	}
+	publish()
+	if got, err := f.read(t.Context(), "config.tar.zst", f.ids[0]); string(got) != "settings" || err != nil {
+		t.Errorf("%q %v", got, err)
+	}
+	usable(2)
+	f.mem.Delete(t.Context(), f.key("config.tar.zst.age.00001"))
+	usable(2)
+	f.mem.FailWrite = func(key string) error {
+		if strings.Contains(key, "config") {
+			return errors.New("refused")
+		}
+		return nil
+	}
+	publish()
+	if f.m.File("config.tar.zst") != nil {
+		t.Error("a file that was not stored is in the manifest")
+	}
+	usable(3)
+}
+
 func TestSourceErrorFailsFile(t *testing.T) {
 	f := newFixture(t)
 	w := f.repo.NewWriter(newManifest(), []age.Recipient{f.ids[0].Recipient()})

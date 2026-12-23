@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ankasoft/pgstash/internal/pg"
-	"github.com/ankasoft/pgstash/internal/schedule"
 )
 
 // Settings are the configuration files that pg_basebackup leaves out, because they
@@ -78,7 +77,7 @@ func outside(i *pg.Info, m *pg.BackupManifest) []string {
 }
 
 // notes are what people should know about a backup although nothing failed.
-func notes(t *Target, i *pg.Info, m *pg.BackupManifest, s Settings) []string {
+func notes(i *pg.Info, m *pg.BackupManifest, s Settings) []string {
 	var out []string
 	if len(m.Unlogged) > 0 {
 		var names []string
@@ -90,11 +89,7 @@ func notes(t *Target, i *pg.Info, m *pg.BackupManifest, s Settings) []string {
 			names = append(names, name)
 		}
 		slices.Sort(names)
-		text := fmt.Sprintf("UNLOGGED tables in %s are restored empty: PostgreSQL leaves their content out of physical backups", strings.Join(names, ", "))
-		if t.Server.Dump != schedule.DumpOff {
-			text += ". Your dumps have it"
-		}
-		out = append(out, text)
+		out = append(out, fmt.Sprintf("UNLOGGED tables in %s are restored empty: PostgreSQL leaves their content out of physical backups", strings.Join(names, ", ")))
 	}
 	if s.Problem != "" {
 		out = append(out, s.Problem)

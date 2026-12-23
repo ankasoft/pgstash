@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+func TestEnviron(t *testing.T) {
+	t.Setenv("PGSTASH_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("PGSTASH_TEST_OTHER", "x")
+	t.Setenv("OTHER", "kept")
+	if e := strings.Join(Environ(), "\n"); strings.Contains(e, "PGSTASH_") || !strings.Contains(e, "OTHER=kept") {
+		t.Error(e)
+	}
+}
+
 func TestReadServerFile(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads as postgres")

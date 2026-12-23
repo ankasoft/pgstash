@@ -32,6 +32,7 @@ func TestWhatIsNotInTheDataDirectory(t *testing.T) {
 			s.sql(hidden)
 			mustDocker(t, "exec", s.container, "sh", "-c", `mkdir -p /etc/postgresql/conf.d && cd /etc/postgresql && cp "$PGDATA/pg_hba.conf" hba.conf &&
 				mv "$PGDATA/pg_ident.conf" ident.conf && ln -s /etc/postgresql/ident.conf "$PGDATA/pg_ident.conf" &&
+				mkdir "$PGDATA/config.from-backup" && echo old >"$PGDATA/config.from-backup/old" &&
 				echo "work_mem = '5MB'" >conf.d/a.conf && echo "include_dir '/etc/postgresql/conf.d'" >>"$PGDATA/postgresql.conf" && chown -R postgres . && chmod 600 hba.conf`)
 			s.sql("alter system set hba_file = '/etc/postgresql/hba.conf'")
 			mustDocker(t, "restart", s.container)
@@ -53,13 +54,13 @@ func TestWhatIsNotInTheDataDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(out, "config.from-backup/") {
+			if !strings.Contains(out, "config.from-backup-2/") {
 				t.Errorf("unexpected output:\n%s", out)
 			}
-			if got, err := m.sh("cd /restore/data/config.from-backup && cat etc/postgresql/hba.conf"); err != nil || got != want {
+			if got, err := m.sh("cd /restore/data/config.from-backup-2 && cat ../config.from-backup/old etc/postgresql/hba.conf"); err != nil || got != "old\n"+want {
 				t.Errorf("%v, got\n%s", err, got)
 			}
-			if got, err := m.sh("cd /restore/data/config.from-backup && grep -c work_mem etc/postgresql/conf.d/a.conf && find . -name pg_ident.conf -size +0 -user postgres | wc -l"); err != nil || strings.Join(strings.Fields(got), " ") != "1 1" {
+			if got, err := m.sh("cd /restore/data/config.from-backup-2 && grep -c work_mem etc/postgresql/conf.d/a.conf && find . -name pg_ident.conf -size +0 -user postgres | wc -l"); err != nil || strings.Join(strings.Fields(got), " ") != "1 1" {
 				t.Errorf("%v, got %s", err, got)
 			}
 			if got := m.query("show work_mem"); got != "4MB" {

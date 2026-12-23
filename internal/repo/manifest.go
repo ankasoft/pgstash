@@ -58,6 +58,9 @@ type Manifest struct {
 	Postgres    Postgres   `json:"postgres"`
 	Encryption  Encryption `json:"encryption"`
 	Files       []File     `json:"files"`
+	// Extras are files that nobody needs to restore the data. A backup is good
+	// without them, so a missing one is not an error.
+	Extras []File `json:"extras,omitempty"`
 }
 
 // Postgres describes the server a backup came from.
@@ -118,7 +121,7 @@ type Object struct {
 // StoredBytes returns the total size of all objects.
 func (m *Manifest) StoredBytes() int64 {
 	var n int64
-	for _, f := range m.Files {
+	for _, f := range slices.Concat(m.Files, m.Extras) {
 		for _, o := range f.Objects {
 			n += o.Size
 		}
@@ -128,9 +131,11 @@ func (m *Manifest) StoredBytes() int64 {
 
 // File returns the named file, or nil.
 func (m *Manifest) File(name string) *File {
-	for i := range m.Files {
-		if m.Files[i].Name == name {
-			return &m.Files[i]
+	for _, fs := range [][]File{m.Files, m.Extras} {
+		for i := range fs {
+			if fs[i].Name == name {
+				return &fs[i]
+			}
 		}
 	}
 	return nil
@@ -196,7 +201,7 @@ func (m *Manifest) validate() error {
 		return err
 	}
 	seen := map[string]bool{}
-	for _, f := range m.Files {
+	for _, f := range slices.Concat(m.Files, m.Extras) {
 		if !fileRE.MatchString(f.Name) || strings.Contains(f.Name, "..") || seen[f.Name] {
 			return fmt.Errorf("manifest has an invalid file name %q", f.Name)
 		}

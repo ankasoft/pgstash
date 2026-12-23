@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ankasoft/pgstash/internal/pg"
 )
 
 // Server is a PostgreSQL server that was found on this machine.
@@ -124,6 +126,7 @@ func (s Server) sql(ctx context.Context, script string) (string, error) {
 	if s.Container == "" {
 		cmd.Dir = "/" // the postgres account may not enter ours
 	}
+	cmd.Env = pg.Environ()
 	var out, errs bytes.Buffer
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &out, &errs
 	if err := cmd.Run(); err != nil {

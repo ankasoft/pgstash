@@ -5,9 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/pg"
-	"github.com/ankasoft/pgstash/internal/schedule"
 )
 
 func TestOutside(t *testing.T) {
@@ -32,12 +30,11 @@ func TestNotes(t *testing.T) {
 		t.Error(m.Other)
 	}
 	i := &pg.Info{Databases: map[string]string{"16384": "app", "5": "postgres"}}
-	s := &Target{Server: &config.Server{Dump: schedule.DumpOff}}
-	n := notes(s, i, m, Settings{Problem: "p"})
-	if len(n) != 2 || !strings.HasPrefix(n[0], "UNLOGGED tables in app, the database with OID 9 are") || strings.Contains(n[0], "dumps") || n[1] != "p" {
+	n := notes(i, m, Settings{Problem: "p"})
+	if len(n) != 2 || !strings.HasPrefix(n[0], "UNLOGGED tables in app, the database with OID 9 are") || n[1] != "p" {
 		t.Errorf("%q", n)
 	}
-	if n := notes(s, i, &pg.BackupManifest{}, Settings{}); n != nil {
+	if n := notes(i, &pg.BackupManifest{}, Settings{}); n != nil {
 		t.Errorf("%q", n)
 	}
 }

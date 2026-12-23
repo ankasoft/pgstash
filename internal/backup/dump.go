@@ -142,6 +142,11 @@ func (j *job) stream(ctx context.Context, w *repo.Writer, file string, compress 
 }
 
 func addCompressed(ctx context.Context, w *repo.Writer, name string, src io.Reader) error {
+	return compressed(src, func(r io.Reader) error { return w.AddFile(ctx, name, r) })
+}
+
+// compressed passes the compressed form of src to add.
+func compressed(src io.Reader, add func(io.Reader) error) error {
 	pr, pw := io.Pipe()
 	defer pr.Close() // unblocks the goroutine if the upload fails
 	go func() {
@@ -154,5 +159,5 @@ func addCompressed(ctx context.Context, w *repo.Writer, name string, src io.Read
 		}
 		pw.CloseWithError(err)
 	}()
-	return w.AddFile(ctx, name, pr)
+	return add(pr)
 }

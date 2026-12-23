@@ -9,7 +9,9 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -20,6 +22,13 @@ type Native struct {
 	// WorkDir is where this job's programs write. Reap stops programs that an
 	// earlier run left behind there.
 	WorkDir string
+}
+
+// Environ returns the environment for other programs. It leaves out pgstash's own
+// variables: they can hold the storage credentials, and some programs run as
+// postgres, whose processes can read each other's environment.
+func Environ() []string {
+	return slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "PGSTASH_") })
 }
 
 func (n *Native) path(name string) string {
@@ -48,7 +57,7 @@ func (n *Native) Run(ctx context.Context, t Tool) error {
 		return err
 	}
 	defer release()
-	cmd.Env = append(os.Environ(), t.Env...)
+	cmd.Env = append(Environ(), t.Env...)
 	cmd.Env = append(cmd.Env, "LC_MESSAGES=C")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = t.Stdin, t.Stdout, &errs
 	err = cmd.Run()
@@ -117,7 +126,7 @@ func (n *Native) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 	}
 	i := &nativeInstance{n: n, sock: sock, superuser: o.Superuser, log: &tail{}, exited: make(chan struct{})}
 	i.cmd = exec.Command(n.path("postgres"), serverArgs(o, sock)...)
-	i.cmd.Env = append(os.Environ(), "LC_MESSAGES=C")
+	i.cmd.Env = append(Environ(), "LC_MESSAGES=C")
 	i.cmd.Stdout, i.cmd.Stderr = i.log, i.log
 	i.cmd.Dir = o.DataDir
 	i.cmd.SysProcAttr = dieWithParent(syscall.SIGINT)
@@ -145,7 +154,7 @@ func (i *nativeInstance) SQL(ctx context.Context, database, script string) (stri
 	var out bytes.Buffer
 	var errs tail
 	cmd := exec.CommandContext(ctx, i.n.path("psql"), append(psqlArgs, "-h", i.sock, "-p", "5432", "-U", i.superuser, "-d", database)...)
-	cmd.Env = append(os.Environ(), "LC_MESSAGES=C")
+	cmd.Env = append(Environ(), "LC_MESSAGES=C")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewBufferString(script), &out, &errs
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()

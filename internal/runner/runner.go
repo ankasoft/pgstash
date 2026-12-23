@@ -207,9 +207,10 @@ func (r *Runner) RunAsked(ctx context.Context, id string) error {
 		}
 		if waiting {
 			err = fmt.Errorf("%s: the backup was not taken, because another one was running for too long", s.Name)
-		} else if _, other := state.Asked(backup.Dir(r.cfg, s), r.now()); other != "" {
-			err = fmt.Errorf("%s: the backup was not taken, because a newer request has replaced this one", s.Name)
 		}
+	}
+	if ctx.Err() == nil && err == nil && !r.took.Load() {
+		r.log.Info("this run took no backup: the request was withdrawn, or replaced by a newer one")
 	}
 	return errors.Join(err, ctx.Err())
 }
@@ -373,7 +374,8 @@ func (w *work) loop(ctx context.Context) {
 			return ok
 		}
 		class := ""
-		switch asked, id := w.request(w.server); {
+		asked, id := w.request(w.server)
+		switch {
 		case asked == "" || asked == repo.ClassDump:
 		case asked != repo.ClassFull:
 			if claim(id) {
@@ -395,13 +397,16 @@ func (w *work) loop(ctx context.Context) {
 				h.Read[class] = w.now()
 				class = scheduled()
 			}
+			if asked != "" && asked == class {
+				claim(id) // this is it; don't take it twice
+			}
 		}
 		if class != "" {
 			busy = true
 			w.physical(ctx, class)
 		}
 		due := w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History())
-		asked, id := w.request(w.server) // that may have taken hours
+		asked, id = w.request(w.server) // that may have taken hours
 		if ctx.Err() == nil && (due || asked == repo.ClassDump) && w.tryHeavy() {
 			if asked == repo.ClassDump && claim(id) || due {
 				busy = true

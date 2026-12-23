@@ -56,8 +56,10 @@ the manifest use zstd, except that `gzip` applies to WAL as well.
 `config.tar.zst` holds the main configuration file, `pg_hba.conf`, `pg_ident.conf` and
 all files that settings in use come from. It doesn't hold files that `pg_hba.conf` or
 `pg_ident.conf` include, nor certificates and keys. Every backup has its own copy, so a
-restore needs only the one of the last backup in the chain. Versions of pgstash that don't
-know this file ignore it.
+restore needs only the one of the last backup in the chain. In
+`manifest.json` it is listed in `extras` instead of `files`: nobody needs it to restore the
+data, so a backup without it is still a good one. Versions of pgstash that don't know it
+ignore it.
 
 A `dump` consists of other files:
 
