@@ -69,7 +69,8 @@ type jobScreen struct {
 	lines []job.Line
 	err   error
 	read  bool
-	up    int // lines scrolled back from the end
+	up    int  // lines scrolled back from the end
+	shown bool // the result has been on the screen
 }
 
 type jobMsg struct {
@@ -169,8 +170,12 @@ func (s *jobScreen) view(a *app, w, h int) string {
 	head := []string{"", stateText(s.info.State) + faint.Render("  started "+moment(s.info.Created, a.now())+", "+duration(end.Sub(s.info.Created)))}
 	var body []string
 	var progress *job.Line
+	result := -1 // where it starts
 	for i, l := range s.lines {
 		if l.Attrs == nil { // the result, for people
+			if result < 0 {
+				result = len(body)
+			}
 			for _, l := range cleanLines(l.Text) {
 				body = append(body, strings.Split(wrap(l, w-2), "\n")...)
 			}
@@ -213,6 +218,9 @@ func (s *jobScreen) view(a *app, w, h int) string {
 	}
 	head = append(head, "")
 	room := max(h-len(head), 1)
+	if !s.shown && !s.info.Active() && result >= 0 { // start reading at its top
+		s.shown, s.up = true, max(len(body)-room-result, 0)
+	}
 	s.up = min(s.up, max(len(body)-room, 0))
 	from := max(len(body)-room-s.up, 0)
 	return strings.Join(append(head, body[from:min(from+room, len(body))]...), "\n")

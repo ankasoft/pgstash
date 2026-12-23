@@ -36,7 +36,8 @@ type setupPlan struct {
 	name           string         // of the server that is added
 	fresh          bool           // there is no configuration yet
 
-	created, saved, written bool // the role, the secrets, the configuration
+	created, saved, written bool              // the role, the secrets, the configuration
+	files                   map[string]string // secrets that this setup wrote, by name
 }
 
 const spoolDir = "/var/lib/pgstash"
@@ -70,6 +71,23 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 		report(check.Result{What: what, Err: err, Note: note})
 		return err
 	}
+	if systemd.Available() {
+		// Find out now what would only fail at the end.
+		if err := l.canSchedule(); err != nil {
+			report(check.Result{What: "switch on scheduled backups", Err: err})
+			return err
+		}
+	}
+	secret := func(name, value string) (string, error) {
+		if f := p.files[name]; f != "" { // from an earlier try
+			return l.saveSecret(filepath.Base(f), value)
+		}
+		f, err := l.newSecret(name, value)
+		if err == nil {
+			p.files[name] = f
+		}
+		return f, err
+	}
 	if p.info != nil && !p.created {
 		err := step("create the role "+p.role, func() (string, error) {
 			st, err := pgsetup.CreateRole(p.role, p.password)
@@ -97,14 +115,14 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 				return "", err
 			}
 			if p.fresh {
-				f, err := l.newSecret("secret-access-key", p.cfg.Storage.SecretAccessKey)
+				f, err := secret("secret-access-key", p.cfg.Storage.SecretAccessKey)
 				if err != nil {
 					return "", err
 				}
 				p.cfg.Storage.SecretAccessKeyFile = f
 			}
 			pass := strings.NewReplacer(`\`, `\\`, ":", `\:`).Replace(p.password)
-			f, err := l.newSecret("pgpass-"+s.Name, "*:*:*:"+p.role+":"+pass)
+			f, err := secret("pgpass-"+s.Name, "*:*:*:"+p.role+":"+pass)
 			s.PasswordFile = f
 			return "in " + filepath.Dir(l.path) + ", only for this account", err
 		})
@@ -121,10 +139,11 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 	}
 	if p.info != nil && p.info.SystemID != "" {
 		// Two clusters can share a port if only one of them listens on TCP.
-		if id, err := check.Identity(ctx, p.cfg, s); err != nil {
-			return err
-		} else if id != p.info.SystemID {
-			err := fmt.Errorf("%s:%d is another PostgreSQL server than the one you chose. Let that one listen on its own port at %s, then run the setup again", s.Host, s.Port, s.Host)
+		id, err := check.Identity(ctx, p.cfg, s)
+		if err == nil && id != p.info.SystemID {
+			err = fmt.Errorf("%s:%d is another PostgreSQL server than the one you chose. Let that one listen on its own port at %s, then run the setup again", s.Host, s.Port, s.Host)
+		}
+		if err != nil {
 			report(check.Result{What: "compare the servers", Err: err})
 			return err
 		}
@@ -143,6 +162,12 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 			return err
 		}
 		p.written = true
+		for name, f := range p.files { // of an earlier try under another name
+			if f != s.PasswordFile && f != p.cfg.Storage.SecretAccessKeyFile {
+				os.Remove(f)
+				delete(p.files, name)
+			}
+		}
 	}
 	return step("switch on scheduled backups", func() (string, error) {
 		if !systemd.Available() {

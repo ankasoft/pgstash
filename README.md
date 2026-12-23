@@ -27,7 +27,7 @@ Good PostgreSQL backup tools exist. We wanted these four things in one of them:
 | 🪶 **Light on the server** | A systemd timer starts the job, and the process exits when it is done. The backup process has its own CPU, memory and disk speed limits. |
 | 🧱 **Small, frequent backups** | Uses the incremental backup built into PostgreSQL 17 and later. No WAL archiving to set up. |
 | 🔐 **A server that can't read its own backups** | Only the public key lives on the server. Someone who breaks in can't decrypt what is in the bucket. |
-| 🛟 **Restore as a first-class feature** | Pick a point in time from a list, see how much disk it needs, and open it next to the live database before you replace anything. |
+| 🛟 **Restore as a first-class feature** | Pick a point in time from a list, see how much disk it needs, and pgstash starts the copy, reads every table and leaves your live database alone. |
 
 ## How little work is it?
 
@@ -72,7 +72,7 @@ flowchart LR
     U(["Terminal UI / CLI"]) --> B
     PG[(PostgreSQL<br/>Docker or native)] --> B
     B --> Z[compress<br/>zstd] --> E[encrypt<br/>age public key] --> S[("R2 / S3<br/>with deletion lock")]
-    S -. your private key .-> V[verify every part] --> C[combine] --> O[open beside<br/>the live database]
+    S -. your private key .-> V[verify every part] --> C[combine] --> O[start a copy and<br/>read every table]
 ```
 
 Backups form a short chain, so each one stays small:
@@ -168,7 +168,7 @@ sudo pgstash schedule off
 journalctl -u pgstash         # what happened
 ```
 
-The timer starts pgstash every 15 minutes. If nothing is due, it reads two small local files and exits. Without systemd, use cron:
+The timer starts pgstash every 15 minutes. If nothing is due, it reads a few small local files and exits. Without systemd, use cron:
 
 ```
 */15 * * * * root /usr/local/bin/pgstash run 2>&1 | logger -t pgstash

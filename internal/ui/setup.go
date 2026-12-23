@@ -55,6 +55,7 @@ type setupScreen struct {
 	results []check.Result
 	news    chan check.Result
 	done    bool
+	err     error // why the last try failed
 }
 
 func newSetup(a *app) screen {
@@ -150,7 +151,7 @@ func (s *setupScreen) esc(a *app) {
 			s.page = pageAccount
 		}
 	case pageApply:
-		if s.done {
+		if s.done || s.plan.written { // only the timer is missing, the settings can change that
 			a.home()
 		} else {
 			s.page = pageReview
@@ -182,12 +183,15 @@ func (s *setupScreen) update(a *app, msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		s.taken, s.page = msg.names, pageKeys
+		if !s.fresh {
+			s.review()
+		}
 		return nil
 	case resultMsg:
 		s.results = append(s.results, check.Result(msg))
 		return s.listen(a)
 	case appliedMsg:
-		s.busy, s.done = "", msg.err == nil
+		s.busy, s.done, s.err = "", msg.err == nil, msg.err
 		return a.look()
 	}
 	k, isKey := msg.(tea.KeyPressMsg)
@@ -207,10 +211,17 @@ func (s *setupScreen) update(a *app, msg tea.Msg) tea.Cmd {
 	case pageAccount:
 		pressed, cmd := s.account.update(msg)
 		if pressed == "go" && s.account.valid() {
-			s.page = pageStorage
-			if !s.fresh {
-				s.review()
+			if s.fresh {
+				s.page = pageStorage
+				return cmd
 			}
+			s.busy = "Looking at the backups in storage..."
+			return a.ask(s, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
+				defer cancel()
+				n, err := a.be.servers(ctx, s.base)
+				return namesMsg{n, err}
+			})
 		}
 		return cmd
 	case pageStorage:
@@ -335,7 +346,10 @@ func (s *setupScreen) updateNewKey(a *app, msg tea.Msg) tea.Cmd {
 // review builds the plan and shows it.
 func (s *setupScreen) review() {
 	srv, f := s.found[s.at], s.account
-	p := &setupPlan{server: srv, info: s.info, fresh: s.fresh, role: f.value("role"), password: f.value("pass")}
+	p := &setupPlan{server: srv, info: s.info, fresh: s.fresh, role: f.value("role"), password: f.value("pass"), files: map[string]string{}}
+	if s.plan != nil {
+		p.files = s.plan.files
+	}
 	if s.info != nil {
 		if old := s.plan; old != nil && old.created && old.server == srv { // an earlier try got this far
 			p.role, p.password, p.created = old.role, old.password, true
@@ -453,14 +467,18 @@ func (s *setupScreen) view(a *app, w, h int) string {
 			"Save it in another place than the first one. Either of the two is enough to open the backups."}[s.key]
 		return "\n" + bold.Render(name) + "\n\n" + para(text) + "\n\n" + s.made[s.key].String() + "\n\n" + s.back.view(w, h-11)
 	case pageReview:
-		return s.viewReview(w)
+		return s.viewReview(a, w)
 	case pageApply:
 		return s.viewApply(w, h)
 	}
 	return ""
 }
 
-func (s *setupScreen) viewReview(w int) string {
+func (s *setupScreen) viewReview(a *app, w int) string {
+	timer := "a timer starts pgstash every 15 minutes"
+	if a.over.timer == timerUnknown {
+		timer = "there is no systemd here: let cron run \"pgstash run\" every 15 minutes"
+	}
 	p := s.plan
 	e := p.entry()
 	out := []string{"", bold.Render("This is what will happen:"), ""}
@@ -471,7 +489,7 @@ func (s *setupScreen) viewReview(w int) string {
 		}
 		out = append(out, "")
 	}
-	out = append(out, "On this machine:", "  the settings go to /etc/pgstash and temporary files to "+clean(p.cfg.SpoolDir), "  a timer starts pgstash every 15 minutes", "")
+	out = append(out, "On this machine:", "  the settings go to /etc/pgstash and temporary files to "+clean(p.cfg.SpoolDir), "  "+timer, "")
 	dump := ""
 	if p.dumps() {
 		dump = ", pg_dump " + e.Dump
@@ -507,6 +525,8 @@ func (s *setupScreen) viewApply(w, h int) string {
 	switch {
 	case s.busy != "":
 		out = append(out, "", s.busy)
+	case s.err != nil && (len(s.results) == 0 || s.results[len(s.results)-1].Err == nil):
+		out = append(out, resultLine(check.Result{What: "setup", Err: s.err}, w))
 	case len(s.results) > 0 && strings.HasPrefix(s.results[len(s.results)-1].What, "connect"):
 		out = append(out, "", "If PostgreSQL refused the connection, add these lines at the top of", "pg_hba.conf, reload it, and try again:", "")
 		for _, l := range pgsetup.HBALines(s.plan.role, s.plan.dumps()) {

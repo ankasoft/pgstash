@@ -458,18 +458,35 @@ func (l *local) schedule(ctx context.Context, on bool) error {
 	if !on {
 		return systemd.Remove(ctx)
 	}
-	exe, err := os.Executable()
-	if err == nil {
-		exe, err = filepath.EvalSymlinks(exe)
-	}
-	if err != nil {
-		return err
-	}
-	path, err := filepath.Abs(l.path)
+	exe, path, err := l.unit()
 	if err != nil {
 		return err
 	}
 	return systemd.Install(ctx, exe, path)
+}
+
+// unit returns the program and the configuration for the timer.
+func (l *local) unit() (exe, path string, err error) {
+	if exe, err = os.Executable(); err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	path, err = filepath.Abs(l.path)
+	return exe, path, err
+}
+
+// canSchedule returns why the timer can't be switched on.
+func (l *local) canSchedule() error {
+	exe, path, err := l.unit()
+	if err != nil {
+		return err
+	}
+	if _, err := systemd.Units(exe, path); err != nil {
+		return err
+	}
+	return systemd.Conflict(path)
 }
 
 // pointOf returns the moment a backup restores to.

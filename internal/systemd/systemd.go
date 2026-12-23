@@ -109,8 +109,8 @@ func Install(ctx context.Context, exe, config string) error {
 	if err != nil {
 		return err
 	}
-	if other := Config(); other != "" && other != config {
-		return fmt.Errorf("scheduled backups on this machine use %s. There can be only one configuration. To change it, run \"pgstash schedule off\" first", other)
+	if err := Conflict(config); err != nil {
+		return err
 	}
 	for name, text := range units {
 		p := filepath.Join(Dir, name)
@@ -125,6 +125,14 @@ func Install(ctx context.Context, exe, config string) error {
 		return err
 	}
 	return systemctl(ctx, "enable", "--now", timer)
+}
+
+// Conflict returns an error if the timer serves another configuration.
+func Conflict(config string) error {
+	if other := Config(); other != "" && other != config {
+		return fmt.Errorf("scheduled backups on this machine use %s. There can be only one configuration. To change it, run \"pgstash schedule off\" first", other)
+	}
+	return nil
 }
 
 // Config returns the configuration that scheduled backups use, or an empty string.

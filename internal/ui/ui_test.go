@@ -558,6 +558,24 @@ func TestKeyFitsWholeChain(t *testing.T) {
 	}
 }
 
+// Other lines of a result must not push its beginning off the screen.
+func TestResultStartsAtTheTop(t *testing.T) {
+	f := newFake()
+	f.job_ = job.Info{ID: "x", Spec: job.Spec{Title: "Restore", Created: noon}, State: job.Done, Ended: noon}
+	for range 20 {
+		f.log = append(f.log, job.Line{Text: "verifying", Attrs: map[string]any{}})
+	}
+	f.log = append(f.log, job.Line{Text: "Read 5 rows without errors."})
+	for range 40 {
+		f.log = append(f.log, job.Line{Text: "WARNING"})
+	}
+	f.over.jobs = []job.Info{f.job_}
+	d := drive(t, f)
+	d.a.width, d.a.height = 80, 24
+	d.run(d.a.push(&jobScreen{id: "x"}))
+	d.see("without errors", "WARNING")
+}
+
 func TestSecretsAreNotReplaced(t *testing.T) {
 	l := &local{path: t.TempDir() + "/config.toml"}
 	a, err1 := l.newSecret("pgpass-x", "1")
