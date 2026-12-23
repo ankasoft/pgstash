@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ankasoft/pgstash/internal/fsutil"
 )
 
 const (
@@ -108,6 +110,14 @@ func Install(ctx context.Context, exe, config string) error {
 	units, err := Units(exe, config)
 	if err != nil {
 		return err
+	}
+	d, err := os.Open(Dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := fsutil.Lock(d); err != nil { // against another pgstash that does the same
+		return fmt.Errorf("lock %s: %w", Dir, err)
 	}
 	if err := Conflict(config); err != nil {
 		return err

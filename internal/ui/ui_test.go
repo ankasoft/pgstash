@@ -576,6 +576,12 @@ func TestResultStartsAtTheTop(t *testing.T) {
 	d.see("without errors", "WARNING")
 }
 
+func TestOnlyKeys(t *testing.T) {
+	if got := onlyKeys("# x\nAGE-SECRET-KEY-PQ-1ABC\n# y\nAGE-SECRET-KEY-1DEF\n"); got != "AGE-SECRET-KEY-PQ-1ABC\nAGE-SECRET-KEY-1DEF" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestSecretsAreNotReplaced(t *testing.T) {
 	l := &local{path: t.TempDir() + "/config.toml"}
 	a, err1 := l.newSecret("pgpass-x", "1")

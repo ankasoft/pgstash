@@ -95,7 +95,10 @@ func oneKeyOpens(m *repo.Manifest, all []*repo.Manifest, keys []string) bool {
 		needed[a.ID] = true
 	}
 	return slices.ContainsFunc(keys, func(k string) bool {
-		return !slices.ContainsFunc(all, func(x *repo.Manifest) bool { return needed[x.ID] && !slices.Contains(x.Encryption.Recipients, k) })
+		same := func(r string) bool { return strings.TrimSpace(r) == strings.TrimSpace(k) }
+		return !slices.ContainsFunc(all, func(x *repo.Manifest) bool {
+			return needed[x.ID] && !slices.ContainsFunc(x.Encryption.Recipients, same)
+		})
 	})
 }
 

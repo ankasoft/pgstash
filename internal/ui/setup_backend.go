@@ -71,6 +71,19 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 		report(check.Result{What: what, Err: err, Note: note})
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(l.path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := fsutil.Lock(d); errors.Is(err, fsutil.ErrLocked) {
+		return errors.New("another setup is running on this machine")
+	} else if err != nil {
+		return err
+	}
 	if systemd.Available() {
 		// Find out now what would only fail at the end.
 		if err := l.canSchedule(); err != nil {
@@ -111,9 +124,6 @@ func (l *local) apply(ctx context.Context, p *setupPlan, report func(check.Resul
 	s := p.entry()
 	if !p.saved {
 		err := step("save the passwords", func() (string, error) {
-			if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
-				return "", err
-			}
 			if p.fresh {
 				f, err := secret("secret-access-key", p.cfg.Storage.SecretAccessKey)
 				if err != nil {

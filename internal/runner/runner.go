@@ -186,7 +186,14 @@ func (c *crowd) join() bool {
 // being uploaded, small ones are taken as scheduled, because the timer can't.
 func (r *Runner) RunAsked(ctx context.Context) error {
 	r.askedOnly = true
-	return r.Run(ctx)
+	err := r.Run(ctx)
+	if ctx.Err() == nil {
+		return err
+	}
+	for i := range r.cfg.Servers { // whoever stopped us doesn't want them later either
+		state.Answered(backup.Dir(r.cfg, &r.cfg.Servers[i]))
+	}
+	return errors.Join(err, ctx.Err())
 }
 
 // Run does everything that is due now. It goes on while a full backup of any

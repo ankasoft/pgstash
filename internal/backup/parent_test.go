@@ -142,6 +142,10 @@ func TestReplacedKeys(t *testing.T) {
 	if m, err := h.choose(repo.ClassFrequent); m != d {
 		t.Errorf("one key stayed: %v, %v", m, err)
 	}
+	h.keys = []string{" age1b "}
+	if m, err := h.choose(repo.ClassFrequent); m != d {
+		t.Errorf("spaces are no new key: %v, %v", m, err)
+	}
 	h.keys = []string{"age1c"} // opens the daily one, but not what it builds on
 	var np *NoParentError
 	if _, err := h.choose(repo.ClassFrequent); !errors.As(err, &np) || !strings.Contains(err.Error(), "public keys were replaced") {

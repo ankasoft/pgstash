@@ -300,7 +300,7 @@ func inOrder(native, docker []program, fromDocker bool) []program {
 
 const keyPrefix = "AGE-SECRET-KEY-"
 
-var keyRE = regexp.MustCompile(`(?i)AGE-SECRET-KEY-1[0-9A-Z]+`)
+var keyRE = regexp.MustCompile(`(?i)AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+`)
 
 // onlyKeys drops the comments around the private keys in a pasted key file.
 func onlyKeys(s string) string {

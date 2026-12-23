@@ -579,3 +579,20 @@ func TestRequestWaitsForTheMachine(t *testing.T) {
 		t.Errorf("waited %d times: %q", waits, w.log)
 	}
 }
+
+// Whoever cancels a waiting request doesn't get the backup later.
+func TestCancelledRequest(t *testing.T) {
+	w := newWorld(t, "")
+	w.ask(repo.ClassFull)
+	other := fsutil.LockFile{Path: w.r.heavy.Path}
+	other.TryLock()
+	defer other.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	w.r.sleep = func(context.Context, time.Time, <-chan error, func() bool) (error, bool) { cancel(); return nil, false }
+	if err := w.r.RunAsked(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+	if a := w.r.asked(&w.r.cfg.Servers[0]); a != "" {
+		t.Errorf("%s is still requested", a)
+	}
+}
