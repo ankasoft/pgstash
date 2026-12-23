@@ -303,7 +303,7 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	if info.UnloggedTables > 0 {
 		x.log.Warn("unlogged tables are restored empty. PostgreSQL does not include them in physical backups", "database", s.Database, "tables", info.UnloggedTables)
 	}
-	x.log.Info("reading from PostgreSQL", "server", s.Name, "version", info.Version, "class", class, "id", m.ID)
+	x.log.Info("reading from PostgreSQL", "version", info.Version, "class", class, "id", m.ID)
 	if err := baseBackup(ctx, j.t, u.work, parentManifest); err != nil {
 		return nil, err
 	}

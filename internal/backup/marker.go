@@ -48,6 +48,9 @@ func marked(slots []string, server string) map[string]bool {
 	return out
 }
 
+// HasMarker returns whether a server already has its marker among its slots.
+func HasMarker(slots []string, server string) bool { return len(marked(slots, server)) > 0 }
+
 var errMarker = errors.New("the server was restarted or rolled back during the backup, or it has too few free replication slots (max_replication_slots)")
 
 // writeMarker adds a finished backup to the marker and keeps the backups that

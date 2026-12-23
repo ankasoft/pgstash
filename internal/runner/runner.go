@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -88,7 +89,12 @@ type Runner struct {
 	heavy     fsutil.LockFile // only one full backup or dump is read at a time on this machine
 	askedOnly bool
 
+	// Reload reads the configuration again. It is called now and then while a run
+	// goes on, to find servers that were added. Optional.
+	Reload func() (*config.Config, error)
+
 	// Replaced in tests.
+	with  func(*config.Config) (*Runner, error) // a runner for another configuration
 	now   func() time.Time
 	sleep func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool)
 	open  func(*config.Server) (session, *state.State, error)
@@ -102,6 +108,7 @@ func New(c *config.Config, version string, log *slog.Logger) (*Runner, error) {
 		return nil, err
 	}
 	r := &Runner{cfg: c, version: version, log: log, notify: n, now: time.Now, sleep: sleep, ping: notify.Ping}
+	r.with = func(c *config.Config) (*Runner, error) { return New(c, version, log) }
 	r.heavy.Path = filepath.Join(c.SpoolDir, ".heavy-lock")
 	r.open = func(s *config.Server) (session, *state.State, error) {
 		own := *c // Open changes it, and servers run in parallel
@@ -186,17 +193,17 @@ func (r *Runner) RunAsked(ctx context.Context) error {
 // server is being uploaded: the timer doesn't start a second pgstash, and smaller
 // backups must not wait for it.
 func (r *Runner) Run(ctx context.Context) error {
-	errs := make([]error, len(r.cfg.Servers))
-	all := &crowd{busy: len(errs), empty: make(chan error)}
+	var mu sync.Mutex
+	errs := map[string]error{}
+	all := &crowd{busy: len(r.cfg.Servers), empty: make(chan error)}
 	var wg sync.WaitGroup
-	for i := range r.cfg.Servers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s := &r.cfg.Servers[i]
+	start := func(r *Runner, s *config.Server) {
+		wg.Go(func() {
 			for {
 				if err := r.server(ctx, s); err != nil {
-					errs[i] = fmt.Errorf("%s: %w", s.Name, err) // the last one is enough
+					mu.Lock()
+					errs[s.Name] = fmt.Errorf("%s: %w", s.Name, err) // the last one is enough
+					mu.Unlock()
 				}
 				all.leave()
 				wake := func() bool { return r.asked(s) != "" }
@@ -204,10 +211,53 @@ func (r *Runner) Run(ctx context.Context) error {
 					return
 				}
 			}
-		}()
+		})
+	}
+	known := map[string]bool{}
+	for i := range r.cfg.Servers {
+		known[r.cfg.Servers[i].Name] = true
+		start(r, &r.cfg.Servers[i])
+	}
+	// A server that is added during a long upload must not wait for its end.
+	added := func() {
+		c, err := r.Reload()
+		if err != nil {
+			return // the next run tells
+		}
+		var own *Runner
+		for i := range c.Servers {
+			s := &c.Servers[i]
+			if known[s.Name] {
+				continue
+			}
+			if own == nil {
+				if own, err = r.with(c); err != nil {
+					return
+				}
+			}
+			if all.join() {
+				known[s.Name] = true
+				r.log.Info("a server was added to the configuration", "server", s.Name)
+				start(own, s)
+			}
+		}
+	}
+	if r.Reload != nil && !r.askedOnly && len(known) > 0 {
+		wg.Go(func() {
+			for {
+				if _, over := r.sleep(ctx, r.now().Add(30*time.Second), all.empty, func() bool { return false }); over {
+					return
+				}
+				added()
+			}
+		})
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	var out []error
+	for _, name := range slices.Sorted(maps.Keys(errs)) {
+		out = append(out, errs[name])
+	}
+	return errors.Join(out...)
 }
 
 func (r *Runner) server(ctx context.Context, s *config.Server) error {
@@ -429,6 +479,9 @@ func Backup(ctx context.Context, c *config.Config, s *config.Server, class, vers
 		return nil, err
 	}
 	m, err := take(ctx, r, x, class)
+	if ctx.Err() != nil {
+		x.State.TryAgain(class, kindOf(class)) // being stopped doesn't count as tonight's backup
+	}
 	x.State.Ended(class)
 	if err != nil {
 		return nil, err

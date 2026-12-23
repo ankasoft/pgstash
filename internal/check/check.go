@@ -17,6 +17,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
+	"github.com/ankasoft/pgstash/internal/schedule"
 	"github.com/ankasoft/pgstash/internal/store"
 )
 
@@ -100,6 +101,9 @@ func Server(ctx context.Context, c *config.Config, s *config.Server) (note strin
 	if err := i.Supported(); err != nil {
 		return "", err
 	}
+	if i.FreeSlots < 2 && !backup.HasMarker(i.Slots, s.Name) {
+		return "", errors.New("only one replication slot is free, but incremental backups need two: one that stays and one while a backup runs. Raise max_replication_slots")
+	}
 	note = "PostgreSQL " + i.Version
 	if !i.DataChecksums {
 		note += ", page checksums are off: damage in the live data can go unnoticed"
@@ -109,6 +113,17 @@ func Server(ctx context.Context, c *config.Config, s *config.Server) (note strin
 	}
 	if i.UnloggedTables > 0 {
 		note += fmt.Sprintf(", %d unlogged table(s) in %s: their content is not backed up", i.UnloggedTables, s.Database)
+	}
+	if s.Dump != schedule.DumpOff {
+		conn := t.Conn
+		conn.User = s.DumpUser
+		out, err := conn.SQL(ctx, t.Runner, "select rolsuper or pg_has_role(current_user, 'pg_read_all_data', 'usage') from pg_roles where rolname = current_user;")
+		if err != nil {
+			return "", fmt.Errorf("pg_dump: %w", err)
+		}
+		if strings.TrimSpace(out) != "t" {
+			return "", fmt.Errorf("pg_dump: %s may not read everything. Run this as a superuser: grant pg_read_all_data to %s", s.DumpUser, s.DumpUser)
+		}
 	}
 	return note, nil
 }

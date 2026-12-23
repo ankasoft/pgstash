@@ -80,7 +80,7 @@ func (j *job) dump(ctx context.Context, s *config.Server, w *repo.Writer, log *s
 		return fmt.Errorf("there is no database to dump")
 	}
 
-	log.Info("dumping", "server", s.Name, "version", j.info.Version, "databases", len(names), "id", j.m.ID)
+	log.Info("dumping", "version", j.info.Version, "databases", len(names), "id", j.m.ID)
 	// Roles first: without them a restored database has no owners.
 	if err := j.stream(ctx, w, FileGlobals, true, log, "pg_dumpall", "--globals-only", "--no-password", "-l", s.Database); err != nil {
 		return err

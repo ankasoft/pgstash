@@ -507,3 +507,48 @@ func TestRequestWaitsForHeavyLock(t *testing.T) {
 	w.run()
 	w.expect("now it is possible", "11 06:30 full", "11 06:30 full published")
 }
+
+// A server that is added while another one uploads for hours is taken care of at once.
+func TestAddedServer(t *testing.T) {
+	w := newWorld(t, "[[server]]\nname = \"new\"\n")
+	more := *w.r.cfg
+	w.r.cfg.Servers = more.Servers[:1]
+	uploading, seen := make(chan struct{}), make(chan string, 9)
+	first := &Runner{cfg: w.r.cfg, log: w.r.log, notify: &notify.Notifier{}, now: func() time.Time { return w.now }}
+	first.sleep = func(ctx context.Context, _ time.Time, done <-chan error, wake func() bool) (error, bool) {
+		return sleep(ctx, time.Now().Add(5*time.Millisecond), done, wake)
+	}
+	first.heavy.Path = filepath.Join(w.dir, ".heavy-lock")
+	open := func(s *config.Server) (session, *state.State, error) {
+		st := state.Load(t.TempDir())
+		return &quick{fake: fake{st: st}, read: func(class string) error {
+			if s.Name == "prod" {
+				<-uploading
+			} else {
+				seen <- s.Name
+			}
+			return st.Add(&repo.Manifest{Class: class, StartedAt: w.now})
+		}}, st, nil
+	}
+	first.open = open
+	first.Reload = func() (*config.Config, error) { return &more, nil }
+	first.with = func(c *config.Config) (*Runner, error) {
+		r := &Runner{cfg: c, log: first.log, notify: first.notify, now: first.now, sleep: first.sleep, open: open}
+		r.heavy.Path = first.heavy.Path
+		return r, nil
+	}
+	go func() {
+		select {
+		case s := <-seen:
+			if s != "new" {
+				t.Errorf("got %q", s)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the new server has to wait")
+		}
+		close(uploading)
+	}()
+	if err := first.Run(t.Context()); err != nil {
+		t.Error(err)
+	}
+}

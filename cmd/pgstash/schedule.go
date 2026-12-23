@@ -35,6 +35,7 @@ func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	r.Reload = func() (*config.Config, error) { return config.Load(*cfg) }
 	if *asked {
 		return r.RunAsked(ctx)
 	}
