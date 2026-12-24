@@ -178,7 +178,7 @@ func (d *Docker) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 		return nil, err
 	}
 	i := &dockerInstance{name: containerName(), superuser: o.Superuser, exited: make(chan struct{})}
-	args := append([]string{"run", "-d", "--log-driver", "local", "--network", "none", "--tmpfs", "/tmp:mode=1777",
+	args := append([]string{"run", "-d", "--log-driver", "local", "--network", "none", "--read-only", "--tmpfs", "/tmp:mode=1777",
 		"--user", fmt.Sprintf("%d:%d", o.Owner.UID, o.Owner.GID), "--mount", bind(Mount{Path: o.DataDir}), "--workdir", "/tmp"}, d.common(i.name)...)
 	args = append(args, "--entrypoint", "postgres", d.Image)
 	args = append(args, serverArgs(o, "/tmp")...)
@@ -192,7 +192,7 @@ func (d *Docker) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 		exec.CommandContext(wctx, "docker", "wait", i.name).Run()
 		close(i.exited)
 	}()
-	ping := func() error { _, _, err := i.SQL(ctx, "postgres", "select 1"); return err }
+	ping := func() error { _, _, err := i.SQL(ctx, AnyDatabase, "select 1"); return err }
 	if err := waitReady(ctx, i.exited, ping, i.log); err != nil {
 		i.Kill()
 		return nil, err
@@ -213,12 +213,22 @@ func (i *dockerInstance) log() string {
 func (i *dockerInstance) SQL(ctx context.Context, database, script string) (string, string, error) {
 	var out bytes.Buffer
 	var errs tail
-	args := append([]string{"exec", "-i", i.name, "psql"}, psqlArgs...)
+	args := append([]string{"exec", "-i", "-e", sessionOptions, i.name, "psql"}, psqlArgs...)
 	cmd := exec.CommandContext(ctx, "docker", append(args, "-h", "/tmp", "-p", "5432", "-U", i.superuser, "-d", database)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &out, &errs
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	return out.String(), errs.String(), toolError(ctx, "psql", err, errs.String())
+}
+
+func (i *dockerInstance) Program(ctx context.Context, name, database string, args ...string) (string, error) {
+	var out bytes.Buffer
+	var errs tail
+	cmd := exec.CommandContext(ctx, "docker", append([]string{"exec", "-e", sessionOptions, "-e", "PGDATABASE=" + database, i.name, name, "-h", "/tmp", "-p", "5432", "-U", i.superuser}, args...)...)
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	cmd.WaitDelay = 10 * time.Second
+	err := cmd.Run()
+	return out.String(), toolError(ctx, name, err, errs.String())
 }
 
 func (i *dockerInstance) Stop(ctx context.Context) error {

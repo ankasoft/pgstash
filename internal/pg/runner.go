@@ -5,7 +5,6 @@ package pg
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -59,6 +58,9 @@ type Owner struct{ UID, GID int }
 type Instance interface {
 	// SQL runs a psql script and returns its output and any warnings.
 	SQL(ctx context.Context, database, script string) (out, warnings string, err error)
+	// Program runs another client program of PostgreSQL. Its output is returned
+	// even if it fails.
+	Program(ctx context.Context, name, database string, args ...string) (out string, err error)
 	// Stop shuts the server down cleanly. Kill is safe to call afterwards.
 	Stop(ctx context.Context) error
 	Kill()
@@ -114,6 +116,21 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), toolError(ctx, name+" "+args[0], err, errs.String())
 }
 
+// AnyDatabase exists on practically every server. Someone may have removed postgres.
+const AnyDatabase = "template1"
+
+// sessionOptions win over settings that the backup has for a database or a role. A
+// time limit would end a long read, and code from the backup must not run just because
+// someone connects.
+const sessionOptions = "PGOPTIONS=-c event_triggers=off -c session_preload_libraries= -c local_preload_libraries=" +
+	" -c statement_timeout=0 -c transaction_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0" +
+	" -c default_transaction_read_only=off"
+
+// StartError means that a restored server ended before it accepted connections.
+type StartError struct{ Log string }
+
+func (e *StartError) Error() string { return "the restored server did not start:\n" + e.Log }
+
 var psqlArgs = []string{"-X", "-A", "-t", "-q", "-w", "-v", "ON_ERROR_STOP=1"}
 
 func serverArgs(o ServerOptions, socketDir string) []string {
@@ -144,7 +161,7 @@ func waitReady(ctx context.Context, exited <-chan struct{}, ping func() error, l
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-exited:
-			return errors.New("the restored server did not start:\n" + log())
+			return &StartError{log()}
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

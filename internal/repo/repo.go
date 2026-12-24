@@ -274,6 +274,22 @@ func Chain(ms []*Manifest, m *Manifest) ([]*Manifest, error) {
 	return append(out, m), nil
 }
 
+// DamagedError means that a backup itself is at fault, and not the network or this
+// machine.
+type DamagedError struct{ Err error }
+
+func (e *DamagedError) Error() string { return e.Err.Error() }
+func (e *DamagedError) Unwrap() error { return e.Err }
+
+// Exists reports whether a backup is still published.
+func (r *Repo) Exists(ctx context.Context, m *Manifest) (bool, error) {
+	_, err := r.Store.Stat(ctx, r.dir(m.Class, m.Server, m.ID)+ManifestName)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // CheckObjects verifies that every object of a backup exists with the right
 // size, without downloading it.
 func (r *Repo) CheckObjects(ctx context.Context, m *Manifest) error {
@@ -281,10 +297,14 @@ func (r *Repo) CheckObjects(ctx context.Context, m *Manifest) error {
 		for _, o := range f.Objects {
 			got, err := r.Store.Stat(ctx, r.dir(m.Class, m.Server, m.ID)+o.Name)
 			if err != nil {
-				return fmt.Errorf("%s: %w", o.Name, err)
+				err = fmt.Errorf("%s: %w", o.Name, err)
+				if errors.Is(err, store.ErrNotFound) {
+					err = &DamagedError{err}
+				}
+				return err
 			}
 			if got.Size != o.Size {
-				return fmt.Errorf("%s has %d bytes in storage, the manifest says %d", o.Name, got.Size, o.Size)
+				return &DamagedError{fmt.Errorf("%s has %d bytes in storage, the manifest says %d", o.Name, got.Size, o.Size)}
 			}
 		}
 	}
@@ -371,7 +391,7 @@ func (j *joinReader) read(p []byte) (int, error) {
 		if j.off == o.Size {
 			j.close()
 			if got := hex.EncodeToString(j.h.Sum(nil)); got != o.SHA256 {
-				return 0, fmt.Errorf("%s is damaged: its SHA-256 does not match the manifest", o.Name)
+				return 0, &DamagedError{fmt.Errorf("%s is damaged: its SHA-256 does not match the manifest", o.Name)}
 			}
 			j.h = nil
 			j.i++
@@ -383,7 +403,7 @@ func (j *joinReader) read(p []byte) (int, error) {
 			if err != nil {
 				cancel()
 				if errors.Is(err, store.ErrNotFound) {
-					return 0, fmt.Errorf("%s is missing from storage", o.Name)
+					return 0, &DamagedError{fmt.Errorf("%s is missing from storage", o.Name)}
 				}
 				if err := j.retry(o, err); err != nil {
 					return 0, err

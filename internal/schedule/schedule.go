@@ -98,10 +98,23 @@ func (h History) fix(now time.Time) History {
 }
 
 // weekly returns the last Night on FullDay.
-func (s Settings) weekly(now time.Time) time.Time {
-	t := s.Night.last(now)
-	for t.Weekday() != s.FullDay {
-		t = s.Night.on(t.AddDate(0, 0, -1))
+func (s Settings) weekly(now time.Time) time.Time { return LastWeekly(now, s.FullDay, s.Night) }
+
+// LastWeekly returns the newest moment on this day of the week and at this time that
+// is not after now.
+func LastWeekly(now time.Time, day time.Weekday, at Clock) time.Time {
+	t := at.last(now)
+	for t.Weekday() != day {
+		t = at.on(t.AddDate(0, 0, -1))
+	}
+	return t
+}
+
+// NextWeekly returns the first one after now.
+func NextWeekly(now time.Time, day time.Weekday, at Clock) time.Time {
+	t := at.on(now)
+	for t.Weekday() != day || !t.After(now) {
+		t = at.on(t.AddDate(0, 0, 1))
 	}
 	return t
 }

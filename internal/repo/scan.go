@@ -22,6 +22,15 @@ type BadBackup struct {
 	Err error
 }
 
+// Location returns the class and ID in the key of a bad backup.
+func (b BadBackup) Location() (class, id string, ok bool) {
+	p := strings.Split(b.Key, "/")
+	if len(p) < 4 || !ValidID(p[len(p)-2]) {
+		return "", "", false
+	}
+	return p[len(p)-4], p[len(p)-2], true
+}
+
 // Scan is everything storage holds for one server.
 type Scan struct {
 	Usable []*Manifest // oldest first

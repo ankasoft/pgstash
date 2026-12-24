@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/ankasoft/pgstash/internal/alert"
 	"github.com/ankasoft/pgstash/internal/backup"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/fsutil"
@@ -75,17 +75,12 @@ func (r realSession) Prune(ctx context.Context) error {
 	return err
 }
 
-type sender interface {
-	Channels() []string
-	Send(context.Context, notify.Message) error
-}
-
 // Runner takes scheduled backups of all servers.
 type Runner struct {
 	cfg     *config.Config
 	version string
 	log     *slog.Logger
-	notify  sender
+	notify  alert.Sender
 
 	heavy fsutil.LockFile // only one full backup or dump is read at a time on this machine
 	only  string          // take just this request, by its ID
@@ -333,11 +328,7 @@ type work struct {
 
 // catchUp deals with what the last run left undone.
 func (w *work) catchUp(ctx context.Context) {
-	for kind, text := range w.state.AllUntold() {
-		if w.tell(ctx, "problem", text) {
-			w.state.Alerted(kind, w.now())
-		}
-	}
+	w.desk().CatchUp(ctx)
 	for _, class := range w.state.Interrupted() {
 		// Full backups and dumps are tried once per night. This one doesn't
 		// count, unless it keeps happening.
@@ -478,9 +469,7 @@ func (w *work) fail(err error) {
 func (w *work) note(ctx context.Context, kind string, err error) error {
 	name := w.server.Name
 	if err == nil {
-		if p := w.state.Worked(kind); p != nil {
-			w.tell(ctx, "solved", fmt.Sprintf("%s: %s works again. It had failed since %s.", name, kind, p.Since.Local().Format("2006-01-02 15:04")))
-		}
+		w.desk().Worked(ctx, kind)
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -498,26 +487,12 @@ func (w *work) note(ctx context.Context, kind string, err error) error {
 	case kind == kindIncremental:
 		threshold = 2 // the next one is minutes away
 	}
-	if w.state.Failed(kind, w.now(), err, threshold) {
-		if w.tell(ctx, "problem", text) {
-			w.state.Alerted(kind, w.now())
-		} else if len(w.notify.Channels()) > 0 {
-			w.state.Untold(kind, text)
-		}
-	}
+	w.desk().Failed(ctx, kind, text, err, threshold)
 	return fmt.Errorf("%s: %w", kind, err)
 }
 
-func (w *work) tell(ctx context.Context, status, text string) bool {
-	if len(w.notify.Channels()) == 0 {
-		return false
-	}
-	host, _ := os.Hostname()
-	if err := w.notify.Send(ctx, notify.Message{Server: w.server.Name, Host: host, Status: status, Text: "pgstash on " + host + "\n" + text, Time: w.now()}); err != nil {
-		w.log.Error("could not send a notification", "server", w.server.Name, "error", err)
-		return false
-	}
-	return true
+func (w *work) desk() *alert.Desk {
+	return &alert.Desk{Server: w.server.Name, State: w.state, Notify: w.notify, Log: w.log, Now: w.now}
 }
 
 // Backup takes one backup because someone asked for it.

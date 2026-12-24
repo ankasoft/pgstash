@@ -36,6 +36,16 @@ type Problem struct {
 	Untold  string    `json:"untold,omitempty"` // a message that could not be sent
 }
 
+// Drill is about the restore tests of a server's backups.
+type Drill struct {
+	Started  time.Time `json:"started"`            // the last attempt
+	Finished time.Time `json:"finished,omitzero"`  // the last test with a result
+	Good     bool      `json:"good"`               // that result
+	Backup   string    `json:"backup,omitempty"`   // the backup it was about
+	Text     string    `json:"text,omitempty"`     // the result in words
+	LastGood time.Time `json:"last_good,omitzero"` // the last test that passed
+}
+
 // State is safe for concurrent use through its methods.
 type State struct {
 	Published map[string]Backup    `json:"published"`
@@ -45,6 +55,7 @@ type State struct {
 	Problems  map[string]*Problem  `json:"problems,omitempty"`
 	Pruned    time.Time            `json:"pruned"`
 	Notes     []string             `json:"notes,omitempty"` // about the newest physical backup; not problems
+	Drill     *Drill               `json:"drill,omitempty"` // on a machine that tests backups
 
 	// Known is false if there was no usable file. It can be rebuilt from
 	// storage.

@@ -119,3 +119,28 @@ func TestExampleIsUnfinished(t *testing.T) {
 		t.Error("the example counts as a real configuration")
 	}
 }
+
+func TestDrill(t *testing.T) {
+	const storage = "[storage]\nregion = \"eu-west-1\"\nbucket = \"b\"\n"
+	const drill = "[[drill]]\nserver = \"prod\"\nkey_file = \"/etc/pgstash/test-key.txt\"\n"
+	c, err := load(t, storage+drill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &c.Drills[0]
+	if day, at := d.Weekly(); day != time.Monday || at.Hour != 12 || d.WorkDir != "/var/lib/pgstash-drill" || d.MinFreeGB != 10 {
+		t.Errorf("unexpected defaults: %+v", d)
+	}
+	for name, text := range map[string]string{
+		"together with a server": valid + drill,
+		"twice":                  storage + drill + drill,
+		"no key":                 storage + "[[drill]]\nserver = \"prod\"\n",
+		"unknown day":            storage + drill + "day = \"pazar\"\n",
+		"unsafe name":            storage + strings.Replace(drill, "prod", "../x", 1),
+		"relative directory":     storage + drill + "work_dir = \"x\"\n",
+	} {
+		if _, err := load(t, text); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

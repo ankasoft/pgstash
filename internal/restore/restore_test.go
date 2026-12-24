@@ -4,8 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -197,5 +200,37 @@ func TestWorkingDirectory(t *testing.T) {
 	defer unlock()
 	if _, err := os.Stat(filepath.Join(work, "leftover")); err == nil {
 		t.Error("the leftovers are still there")
+	}
+}
+
+func TestWhoIsToBlame(t *testing.T) {
+	m := &repo.Manifest{Postgres: repo.Postgres{Image: "postgis/postgis:18"}}
+	bad := func(err error) bool { var d *repo.DamagedError; return errors.As(err, &d) }
+	exit := func(code string) error { return exec.Command("sh", "-c", "exit "+code).Run() }
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"damaged page":      {fmt.Errorf("psql failed: %w\nERROR:  invalid page in block 3", exit("3")), true},
+		"does not start":    {&pg.StartError{Log: "PANIC: could not locate a valid checkpoint record"}, true},
+		"amcheck":           {&repo.DamagedError{Err: errors.New("btree index")}, true},
+		"missing extension": {fmt.Errorf("psql failed: %w\nERROR:  could not access file \"$libdir/postgis-3\"", exit("3")), false},
+		"missing locale":    {&pg.StartError{Log: `FATAL: database locale is incompatible with operating system`}, false},
+		"container killed":  {fmt.Errorf("psql failed: %w", exit("137")), false},
+		"disk full":         {fmt.Errorf("psql failed: %w\nNo space left on device", exit("3")), false},
+	} {
+		got := blameServer(c.err, m)
+		if bad(got) != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
+		if strings.HasPrefix(name, "missing") && !strings.Contains(got.Error(), "postgis/postgis:18") {
+			t.Errorf("%s: no hint: %v", name, got)
+		}
+	}
+	if !bad(blameTool(exit("1"))) || bad(blameTool(exit("125"))) || blameTool(nil) != nil {
+		t.Error("blameTool")
+	}
+	if _, err := os.Open("/does/not/exist"); bad(blame(err)) || !bad(blame(io.ErrUnexpectedEOF)) {
+		t.Error("blame")
 	}
 }

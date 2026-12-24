@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -83,7 +84,16 @@ func existingParent(p string) string {
 	return filepath.Dir(p)
 }
 
-func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+// fetched is a data directory that was downloaded and verified.
+type fetched struct {
+	target string // where it should go
+	data   string // where it is
+	owner  pg.Owner
+	files  []string // configuration that nothing uses
+	close  func()   // removes what is still in the working directory
+}
+
+func fetch(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (_ *fetched, err error) {
 	m := chain[len(chain)-1]
 	target, err := filepath.Abs(o.Target)
 	if err != nil {
@@ -115,8 +125,12 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	defer os.RemoveAll(work) // the finished directory is moved out of it
+	clean := func() { os.RemoveAll(work); unlock() }
+	defer func() {
+		if err != nil {
+			clean()
+		}
+	}()
 
 	data := filepath.Join(work, "data")
 	var total int64
@@ -132,6 +146,17 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	if err != nil {
 		return nil, err
 	}
+	return &fetched{target: target, data: data, owner: owner, files: files, close: clean}, nil
+}
+
+func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+	m := chain[len(chain)-1]
+	f, err := fetch(ctx, r, chain, o, log)
+	if err != nil {
+		return nil, err
+	}
+	defer f.close() // the finished directory is moved out before
+	target, data, owner, files := f.target, f.data, f.owner, f.files
 	if o.NoStart {
 		unix.Sync()
 		if err := os.Rename(data, target); err != nil {
@@ -152,7 +177,7 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 		return nil, err
 	}
 	log.Info("starting the restored server without network and reading all tables")
-	rep, err := tryOut(ctx, o.Runner, data, m, owner)
+	rep, err := tryOut(ctx, o.Runner, data, m, owner, readTables)
 	if err != nil && ctx.Err() == nil {
 		// Someone may need this data badly, and the download may have taken hours.
 		os.Remove(filepath.Join(data, "postmaster.pid")) // it was killed
@@ -248,7 +273,7 @@ func (e *UntestedError) Unwrap() error { return e.Err }
 // blocks without noticing and writes a new, matching manifest for the result.
 func fetchChain(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, work, data string, owner pg.Owner, log *slog.Logger) error {
 	verify := func(dir string, extra ...string) error {
-		return o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: append(extra, "--quiet", dir), Mounts: []pg.Mount{{Path: dir, ReadOnly: true}}, As: &owner})
+		return blameTool(o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: append(extra, "--quiet", dir), Mounts: []pg.Mount{{Path: dir, ReadOnly: true}}, As: &owner}))
 	}
 	// The programs run as this account and must be able to enter and write here.
 	if os.Geteuid() != owner.UID {
@@ -282,7 +307,7 @@ func fetchChain(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Opt
 	}
 	log.Info("combining", "parts", len(parts))
 	if err := o.Runner.Run(ctx, pg.Tool{Name: "pg_combinebackup", Args: append([]string{"--no-sync", "--output", data}, parts...), Mounts: []pg.Mount{{Path: work}}, As: &owner}); err != nil {
-		return err
+		return blameTool(err)
 	}
 	if os.Geteuid() != owner.UID {
 		err := filepath.WalkDir(data, func(p string, _ fs.DirEntry, err error) error {
@@ -418,6 +443,27 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 	return func() { d.Close() }, nil
 }
 
+var errNotOurs = errors.New("it is not the one that belongs to this backup")
+
+// blame marks what is wrong with the content of a file. Errors of the operating system
+// are about this machine. If the download itself failed, ReadFile reports that instead.
+func blame(err error) error {
+	var p *fs.PathError
+	if err == nil || errors.As(err, &p) {
+		return err
+	}
+	return &repo.DamagedError{Err: err}
+}
+
+// blameTool does the same for a program of PostgreSQL that found fault with the files.
+func blameTool(err error) error {
+	var e *exec.ExitError // docker itself uses other codes than 1
+	if errors.As(err, &e) && e.ExitCode() == 1 && !strings.Contains(err.Error(), "No space left") {
+		return &repo.DamagedError{Err: err}
+	}
+	return err
+}
+
 func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Identity, dir string, owner pg.Owner, wal bool) error {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
@@ -456,7 +502,7 @@ func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Ide
 					return err
 				}
 				if got := hex.EncodeToString(h.Sum(nil)); got != m.Postgres.ManifestSHA256 {
-					return errors.New("it is not the one that belongs to this backup")
+					return errNotOurs
 				}
 				return nil
 			})
@@ -467,7 +513,7 @@ func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Ide
 		steps = append(steps, step{walFile, x.untar("pg_wal", path.Ext(walFile))})
 	}
 	for _, s := range steps {
-		if err := r.ReadFile(ctx, m, s.file, ids, s.fn); err != nil {
+		if err := r.ReadFile(ctx, m, s.file, ids, func(r io.Reader) error { return blame(s.fn(r)) }); err != nil {
 			return err
 		}
 	}
@@ -580,6 +626,7 @@ func writeConfig(dir, final string, owner pg.Owner, prepared int) error {
 		"primary_conninfo = ''",
 		"max_logical_replication_workers = 0",
 		"autovacuum = off",
+		"event_triggers = off", // one for logins would run code from the backup
 		"ssl = off",
 		"logging_collector = off",
 		"log_destination = 'stderr'",
@@ -628,7 +675,9 @@ select format('select count(*) from %s', oid::regclass) from pg_class
 \gexec
 `
 
-func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owner pg.Owner) (*Report, error) {
+// tryOut starts the server and runs script in every database, and then more in the
+// same place.
+func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owner pg.Owner, script string, more ...func(ctx context.Context, in pg.Instance, db string, rep *Report) error) (*Report, error) {
 	in, err := r.Start(ctx, pg.ServerOptions{
 		DataDir: dir, ConfigFile: filepath.Join(dir, confFile), HBAFile: filepath.Join(dir, hbaFile),
 		IdentFile: filepath.Join(dir, identFile), Superuser: m.Postgres.Superuser, Owner: owner,
@@ -637,28 +686,28 @@ func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owne
 		return nil, err
 	}
 	defer in.Kill()
-	out, _, err := in.SQL(ctx, "postgres", "show data_directory;")
+	out, _, err := in.SQL(ctx, pg.AnyDatabase, "show data_directory;")
 	if err != nil {
 		return nil, err
 	}
 	if got := strings.TrimSpace(out); got != dir {
 		return nil, fmt.Errorf("the restored server opened %q instead of %q", got, dir)
 	}
-	out, _, err = in.SQL(ctx, "postgres", "select system_identifier from pg_control_system();")
+	out, _, err = in.SQL(ctx, pg.AnyDatabase, "select system_identifier from pg_control_system();")
 	if err != nil {
 		return nil, err
 	}
 	if got := strings.TrimSpace(out); got != m.Postgres.SystemIdentifier {
-		return nil, fmt.Errorf("the restored server has system identifier %s, the backup says %s", got, m.Postgres.SystemIdentifier)
+		return nil, &repo.DamagedError{Err: fmt.Errorf("the restored server has system identifier %s, the backup says %s", got, m.Postgres.SystemIdentifier)}
 	}
-	out, _, err = in.SQL(ctx, "postgres", "select datname from pg_database where datallowconn order by datname;")
+	out, _, err = in.SQL(ctx, pg.AnyDatabase, "select datname from pg_database where datallowconn order by datname;")
 	if err != nil {
 		return nil, err
 	}
 	rep := &Report{}
 	for db := range strings.Lines(out) {
 		db = strings.TrimSuffix(db, "\n")
-		counts, warn, err := in.SQL(ctx, db, readTables)
+		counts, warn, err := in.SQL(ctx, db, script)
 		if err != nil {
 			return nil, fmt.Errorf("read database %q: %w", db, err)
 		}
@@ -666,13 +715,18 @@ func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owne
 		if warn != "" {
 			rep.Warnings = append(rep.Warnings, warn)
 		}
-		for c := range strings.FieldsSeq(counts) {
-			n, err := strconv.ParseInt(c, 10, 64)
+		for c := range strings.Lines(counts) {
+			n, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(c), "COPY "), 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("read database %q: unexpected output %q", db, c)
 			}
 			rep.Relations++
 			rep.Rows += n
+		}
+		for _, f := range more {
+			if err := f(ctx, in, db, rep); err != nil {
+				return nil, fmt.Errorf("check database %q: %w", db, err)
+			}
 		}
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, time.Hour) // the final checkpoint can take long

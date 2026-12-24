@@ -1,0 +1,241 @@
+package drill
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"filippo.io/age"
+
+	"github.com/ankasoft/pgstash/internal/config"
+	"github.com/ankasoft/pgstash/internal/notify"
+	"github.com/ankasoft/pgstash/internal/pg"
+	"github.com/ankasoft/pgstash/internal/repo"
+	"github.com/ankasoft/pgstash/internal/restore"
+	"github.com/ankasoft/pgstash/internal/state"
+	"github.com/ankasoft/pgstash/internal/store"
+)
+
+type outbox struct{ sent []notify.Message }
+
+func (o *outbox) Channels() []string { return []string{"test"} }
+func (o *outbox) Send(_ context.Context, m notify.Message) error {
+	o.sent = append(o.sent, m)
+	return nil
+}
+
+type fixture struct {
+	*Tester
+	t     *testing.T
+	mem   *store.Memory
+	key   age.Recipient
+	mail  *outbox
+	pings int
+	clock time.Time
+	tried []string // IDs
+	fail  error
+}
+
+func newFixture(t *testing.T) *fixture {
+	id, _ := age.GenerateX25519Identity()
+	key := filepath.Join(t.TempDir(), "key")
+	os.WriteFile(key, []byte(id.String()), 0o600)
+	d := &config.Drill{Server: "prod", KeyFile: key, WorkDir: t.TempDir(), PingURL: "https://ping"}
+	if err := d.Check(); err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, mem: store.NewMemory(), key: id.Recipient(), mail: &outbox{}, clock: time.Date(2026, 1, 6, 12, 0, 0, 0, time.Local)} // a Tuesday
+	r := &repo.Repo{Store: f.mem, ObjectSize: 1 << 20}
+	f.Tester = &Tester{drill: d, repo: r, quick: r, log: slog.New(slog.DiscardHandler), notify: f.mail,
+		now:   func() time.Time { return f.clock },
+		image: func(context.Context, *repo.Manifest, string) (pg.Runner, error) { return nil, nil },
+		ping:  func(context.Context, string) error { f.pings++; return nil },
+		try: func(_ context.Context, _ *repo.Repo, chain []*repo.Manifest, _ restore.Options, _ *slog.Logger) (*restore.Report, error) {
+			f.tried = append(f.tried, chain[len(chain)-1].ID)
+			if f.fail != nil {
+				return nil, f.fail
+			}
+			return &restore.Report{Databases: 3, Relations: 40, Rows: 1000}, nil
+		}}
+	return f
+}
+
+func (f *fixture) publish(old time.Duration, parent *repo.Manifest) *repo.Manifest {
+	at := f.clock.Add(-old)
+	m := &repo.Manifest{ID: repo.NewID(at), Server: "prod", Class: repo.ClassFull, StartedAt: at, EndedAt: at, Encryption: repo.Encryption{Scheme: "age"},
+		Postgres: repo.Postgres{VersionNum: 180001, SystemIdentifier: "1", Timeline: 1, StartLSN: "0/2000028", EndLSN: "0/2000120"}}
+	if parent != nil {
+		m.Class, m.Ancestors = repo.ClassFrequent, append(slices.Clone(parent.Ancestors), parent.Ref())
+	}
+	w := f.repo.NewWriter(m, []age.Recipient{f.key})
+	if err := w.AddFile(f.t.Context(), restore.SmallestFile, strings.NewReader("small")); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := w.Publish(f.t.Context()); err != nil {
+		f.t.Fatal(err)
+	}
+	return m
+}
+
+func (f *fixture) last() string {
+	if len(f.mail.sent) == 0 {
+		return ""
+	}
+	m := f.mail.sent[len(f.mail.sent)-1]
+	return m.Status + ": " + m.Text
+}
+
+func damaged(err error) bool { var d *repo.DamagedError; return errors.As(err, &d) }
+
+func TestGoodBackup(t *testing.T) {
+	f := newFixture(t)
+	full := f.publish(2*time.Hour, nil)
+	m := f.publish(time.Hour, full)
+	text, err := f.Run(t.Context(), true)
+	if err != nil || !strings.Contains(text, m.ID+" (frequent, 2 parts)") || !strings.Contains(text, "1000 rows in 40 tables") {
+		t.Fatal(text, err)
+	}
+	if f.pings != 1 || !strings.HasPrefix(f.last(), "ok: ") {
+		t.Errorf("%d pings, %q", f.pings, f.last())
+	}
+	// Not again before next Monday.
+	f.clock = f.clock.Add(24 * time.Hour)
+	if text, err := f.Run(t.Context(), true); text != "" || err != nil || len(f.tried) != 1 {
+		t.Error(text, err, f.tried)
+	}
+	st := state.Load(Dir(f.drill)).Drill
+	if next := Next(f.drill, st, f.clock); next.Weekday() != time.Monday || next.Hour() != 12 || !Due(f.drill, st, next) || Due(f.drill, st, next.Add(-time.Minute)) {
+		t.Error(next)
+	}
+	// Unless someone asks. Then nobody else has to hear about it.
+	f.publish(0, nil)
+	if text, err := f.Run(t.Context(), false); text == "" || err != nil || len(f.mail.sent) != 1 {
+		t.Error(text, err, f.last())
+	}
+}
+
+func TestBadBackup(t *testing.T) {
+	f := newFixture(t)
+	f.publish(time.Hour, nil)
+	f.fail = &repo.DamagedError{Err: errors.New("a page is damaged")}
+	if _, err := f.Run(t.Context(), true); !damaged(err) || !strings.Contains(f.last(), "problem: ") || !strings.Contains(f.last(), "a page is damaged") || f.pings != 0 {
+		t.Fatal(err, f.last())
+	}
+	if d := state.Load(Dir(f.drill)).Drill; d.Good || d.Finished.IsZero() || !strings.Contains(d.Text, "a page is damaged") {
+		t.Errorf("%+v", d)
+	}
+	f.fail = nil
+	if _, err := f.Run(t.Context(), false); err != nil || !strings.HasPrefix(f.last(), "solved: ") {
+		t.Fatal(err, f.last())
+	}
+}
+
+// A test that could not be done says nothing about the backup.
+func TestNoResult(t *testing.T) {
+	f := newFixture(t)
+	f.publish(time.Hour, nil)
+	f.fail = errors.New("Docker is not running")
+	for i := range patience {
+		if len(f.mail.sent) > 0 {
+			t.Fatalf("a message after %d attempts: %s", i, f.last())
+		}
+		if _, err := f.Run(t.Context(), true); err == nil || damaged(err) {
+			t.Fatal(err)
+		}
+		if text, err := f.Run(t.Context(), true); text != "" || err != nil {
+			t.Fatal("tried again at once:", text, err)
+		}
+		f.clock = f.clock.Add(retryAfter)
+	}
+	if len(f.mail.sent) != 1 || !strings.Contains(f.last(), "nothing is known about the backups") {
+		t.Fatal(f.last())
+	}
+	f.fail = nil
+	if _, err := f.Run(t.Context(), true); err != nil || !strings.HasPrefix(f.mail.sent[1].Status, "solved") || !strings.HasPrefix(f.last(), "ok") {
+		t.Fatal(err, f.last())
+	}
+}
+
+func TestDeletedDuringTheTest(t *testing.T) {
+	f := newFixture(t)
+	m := f.publish(time.Hour, nil)
+	try := f.try
+	f.try = func(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o restore.Options, log *slog.Logger) (*restore.Report, error) {
+		f.mem.Delete(ctx, "full/prod/"+m.ID+"/manifest.json")
+		f.fail = &repo.DamagedError{Err: errors.New("an object is missing")}
+		return try(ctx, r, chain, o, log)
+	}
+	if _, err := f.Run(t.Context(), false); err == nil || damaged(err) || !strings.Contains(err.Error(), "was deleted during the test") {
+		t.Fatal(err)
+	}
+}
+
+// A good older backup must not hide that newer ones are unusable or missing.
+func TestNewestBackup(t *testing.T) {
+	for name, c := range map[string]struct {
+		prepare func(f *fixture)
+		want    string
+	}{
+		"none": {func(*fixture) {}, "there are no backups"},
+		"old":  {func(f *fixture) { f.publish(30*time.Hour, nil) }, "30 hours old"},
+		"newer one is broken": {func(f *fixture) {
+			f.publish(3*time.Hour, nil)
+			m := f.publish(time.Hour, nil)
+			f.mem.Delete(f.t.Context(), "full/prod/"+m.ID+"/"+restore.SmallestFile+".age.00001")
+		}, "newer backup"},
+		"all broken": {func(f *fixture) {
+			m := f.publish(time.Hour, nil)
+			f.mem.Delete(f.t.Context(), "full/prod/"+m.ID+"/"+restore.SmallestFile+".age.00001")
+		}, "no backup is usable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			c.prepare(f)
+			if _, err := f.Run(t.Context(), true); !damaged(err) || !strings.Contains(err.Error(), c.want) || f.pings != 0 {
+				t.Error(err)
+			}
+		})
+	}
+	// An older one that is broken doesn't matter.
+	f := newFixture(t)
+	m := f.publish(3*time.Hour, nil)
+	f.publish(time.Hour, nil)
+	f.mem.Delete(t.Context(), "full/prod/"+m.ID+"/"+restore.SmallestFile+".age.00001")
+	if _, err := f.Run(t.Context(), true); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestImageIsNotTakenFromTheBackup(t *testing.T) {
+	m := &repo.Manifest{Postgres: repo.Postgres{VersionNum: 180001, Image: "evil:18"}}
+	if got := Image(&config.Drill{}, m); got != "postgres:18" {
+		t.Error(got)
+	}
+	if got := Image(&config.Drill{DockerImage: "postgis/postgis:18-3.6"}, m); got != "postgis/postgis:18-3.6" {
+		t.Error(got)
+	}
+}
+
+func TestInterrupted(t *testing.T) {
+	f := newFixture(t)
+	f.publish(time.Hour, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	f.fail = &repo.DamagedError{Err: errors.New("killed")}
+	try := f.try
+	f.try = func(c context.Context, r *repo.Repo, chain []*repo.Manifest, o restore.Options, log *slog.Logger) (*restore.Report, error) {
+		cancel()
+		return try(c, r, chain, o, log)
+	}
+	if _, err := f.Run(ctx, true); !errors.Is(err, context.Canceled) || len(f.mail.sent) > 0 {
+		t.Fatal(err, f.last())
+	}
+	if d := state.Load(Dir(f.drill)).Drill; !d.Finished.IsZero() || !Due(f.drill, d, f.clock.Add(retryAfter)) {
+		t.Errorf("%+v", d)
+	}
+}
