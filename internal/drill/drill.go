@@ -82,10 +82,15 @@ func New(c *config.Config, d *config.Drill, log *slog.Logger) (*Tester, error) {
 	}
 	t := &Tester{drill: d, repo: r, quick: quick, log: log.With("server", d.Server), notify: n, now: time.Now, try: restore.Try, ping: notify.Ping}
 	t.image = t.docker
-	t.clean = func(ctx context.Context) error {
-		return restore.RemoveAbandoned(ctx, t.target(), &pg.Docker{Scope: t.scope()})
-	}
+	t.clean = func(ctx context.Context) error { return Clean(ctx, d) }
 	return t, nil
+}
+
+// Clean deletes what an interrupted test left behind, which is unencrypted data. It works
+// even if New doesn't.
+func Clean(ctx context.Context, d *config.Drill) error {
+	t := &Tester{drill: d}
+	return restore.RemoveAbandoned(ctx, t.target(), &pg.Docker{Scope: t.scope()})
 }
 
 func (t *Tester) dir() string { return Dir(t.drill) }
@@ -158,7 +163,7 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 	}); err != nil {
 		return "", err
 	}
-	id, text, err := t.test(ctx)
+	res, err := t.test(ctx)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -166,22 +171,30 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 	var bad *repo.DamagedError
 	if err != nil && !errors.As(err, &bad) {
 		t.log.Error("the restore test could not be done", "error", err)
-		desk.Failed(ctx, KindNoTest, fmt.Sprintf("%s: the restore test could not be done, so nothing is known about the backups. pgstash tries again every hour.\n%v", name, err), err, patience)
+		desk.Failed(ctx, KindNoTest, fmt.Sprintf("%s: the restore test could not be done, so nothing is known about the backups. pgstash tries again every hour.\n%s", name, res.public), err, patience)
 		return "", err
 	}
-	// People hear about a bad backup before the test counts as done. If this machine
-	// goes down in between, the test runs again.
+	// People hear about the result before the test counts as done. If this machine goes
+	// down in between, the test runs again.
 	if err != nil {
-		text = err.Error()
-		t.log.Error("the restore test found a problem", "backup", id, "error", err)
-		desk.Failed(ctx, KindBad, fmt.Sprintf("%s: THE RESTORE TEST FAILED.\n%v\n\nTake a new full backup on the database server: pgstash backup %s\nThen test it here: pgstash drill %s", name, err, name, name), err, 1)
+		res.text = err.Error()
+		t.log.Error("the restore test found a problem", "backup", res.id, "error", err)
+		desk.Failed(ctx, KindBad, fmt.Sprintf("%s: THE RESTORE TEST FAILED.\n%s\n\nTake a new full backup on the database server: pgstash backup %s\nThen test it here: pgstash drill %s", name, res.public, name, name), err, 1)
 	} else {
 		desk.Worked(ctx, KindBad)
 	}
 	desk.Worked(ctx, KindNoTest)
+	if err == nil && onlyIfDue {
+		desk.Tell(ctx, "ok", name+": the restore test passed.\n"+res.public)
+	}
+	if err == nil && t.drill.PingURL != "" {
+		if err := t.ping(ctx, t.drill.PingURL); err != nil {
+			t.log.Warn("could not send the ping", "error", err)
+		}
+	}
 	if serr := st.Change(func() {
 		d := st.Drill
-		d.Finished, d.Good, d.Backup, d.Text = t.now(), err == nil, id, text
+		d.Finished, d.Good, d.Backup, d.Text = t.now(), err == nil, res.id, res.text
 		if d.Good {
 			d.LastGood = d.Finished
 		}
@@ -191,15 +204,7 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 	if err != nil {
 		return "", err
 	}
-	if onlyIfDue {
-		desk.Tell(ctx, "ok", name+": the restore test passed.\n"+text)
-	}
-	if t.drill.PingURL != "" {
-		if err := t.ping(ctx, t.drill.PingURL); err != nil {
-			t.log.Warn("could not send the ping", "error", err)
-		}
-	}
-	return text, nil
+	return res.text, nil
 }
 
 func (t *Tester) docker(ctx context.Context, m *repo.Manifest, scope string) (pg.Runner, error) {
@@ -227,26 +232,35 @@ func Image(d *config.Drill, m *repo.Manifest) string {
 // Choose returns the newest physical backup with everything it needs. problem says why
 // a newer one can't be used, or that there is none that is recent.
 func Choose(s *repo.Scan, now time.Time) (chain []*repo.Manifest, problem error) {
-	for _, b := range s.Bad {
-		var u *repo.UnreadError
-		if class, _, _ := b.Location(); class != repo.ClassDump && errors.As(b.Err, &u) {
-			return nil, fmt.Errorf("%s: %w", b.Key, b.Err) // storage has a problem, not the backup
-		}
-	}
 	ms := repo.Physical(s.Usable)
-	if len(ms) == 0 {
-		if len(s.Bad) > 0 {
-			return nil, &repo.DamagedError{Err: fmt.Errorf("no backup is usable. %s: %w", s.Bad[len(s.Bad)-1].Key, s.Bad[len(s.Bad)-1].Err)}
-		}
-		return nil, &repo.DamagedError{Err: errors.New("there are no backups")}
+	newest := ""
+	if len(ms) > 0 {
+		newest = ms[len(ms)-1].ID
 	}
-	m := ms[len(ms)-1]
+	var unread, bad error
 	for _, b := range s.Bad {
 		class, id, ok := b.Location()
-		if ok && class != repo.ClassDump && id > m.ID { // IDs start with the time
-			problem = &repo.DamagedError{Err: fmt.Errorf("the newer backup %s can't be used: %w", id, b.Err)}
+		if !ok || class == repo.ClassDump || id <= newest { // IDs start with the time
+			continue
+		}
+		var u *repo.UnreadError
+		if errors.As(b.Err, &u) { // storage has a problem, not the backup
+			unread = fmt.Errorf("%s: %w", b.Key, b.Err)
+		} else {
+			bad = fmt.Errorf("the newer backup %s can't be used: %w", id, b.Err)
 		}
 	}
+	switch {
+	case unread != nil && (bad == nil || len(ms) == 0):
+		return nil, unread
+	case len(ms) == 0 && bad != nil:
+		return nil, &repo.DamagedError{Err: fmt.Errorf("no backup is usable: %w", bad)}
+	case len(ms) == 0:
+		return nil, &repo.DamagedError{Err: errors.New("there are no backups")}
+	case bad != nil:
+		problem = &repo.DamagedError{Err: bad}
+	}
+	m := ms[len(ms)-1]
 	if age := now.Sub(m.EndedAt); problem == nil && age > maxAge {
 		problem = &repo.DamagedError{Err: fmt.Errorf("the newest backup is %d hours old. Is the database server still taking backups?", int(age.Hours()))}
 	}
@@ -257,18 +271,26 @@ func Choose(s *repo.Scan, now time.Time) (chain []*repo.Manifest, problem error)
 	return chain, problem
 }
 
-func (t *Tester) test(ctx context.Context) (id, text string, err error) {
+// result is what a test found out. public is the part of text that may leave this machine.
+type result struct{ id, text, public string }
+
+func (t *Tester) test(ctx context.Context) (res result, err error) {
+	defer func() {
+		if err != nil && res.public == "" {
+			res.public = err.Error()
+		}
+	}()
 	ids, err := t.drill.Identities()
 	if err != nil {
-		return "", "", err
+		return res, err
 	}
 	s, err := t.quick.Scan(ctx, t.drill.Server)
 	if err != nil {
-		return "", "", err
+		return res, err
 	}
 	chain, problem := Choose(s, t.now())
 	if len(chain) == 0 {
-		return "", "", problem
+		return res, problem
 	}
 	m := chain[len(chain)-1]
 	// Read-only credentials can't do this. The newest backup is safe for days anyway.
@@ -279,26 +301,45 @@ func (t *Tester) test(ctx context.Context) (id, text string, err error) {
 	}
 	start := t.now()
 	rep, err := t.restore(ctx, chain, ids)
+	private := "What PostgreSQL said may contain data, so it is only on this machine. See it with: pgstash status " + t.drill.Server
+	res.id = m.ID
 	if err != nil {
+		public := err.Error()
+		var said *restore.ServerError
+		if errors.As(err, &said) {
+			public = said.Public + ". " + private
+		}
+		res.public = fmt.Sprintf("backup %s: %s", m.ID, public)
 		err = fmt.Errorf("backup %s: %w", m.ID, err)
 		var bad *repo.DamagedError
 		if errors.As(err, &bad) {
 			if gone := t.gone(ctx, chain); gone != nil {
-				return "", "", gone
+				return result{}, gone
 			}
-			err = errors.Join(err, problem)
+			if problem != nil {
+				res.public += "\n" + problem.Error()
+				err = errors.Join(err, problem)
+			}
 		}
-		return m.ID, "", err
+		return res, err
 	}
-	text = fmt.Sprintf("Backup %s (%s, %d parts) opens and has the data as of %s. Read %d rows in %d tables of %d databases in %s.",
+	res.text = fmt.Sprintf("Backup %s (%s, %d parts) opens and has the data as of %s. Read %d rows in %d tables of %d databases in %s.",
 		m.ID, m.Class, len(chain), m.EndedAt.Local().Format("2006-01-02 15:04"), rep.Rows, rep.Relations, rep.Databases, t.now().Sub(start).Round(time.Second))
 	for _, w := range rep.Warnings {
-		text += "\nNote: " + strings.TrimSpace(w)
+		res.text += "\nNote: " + strings.TrimSpace(w)
+	}
+	res.public = res.text
+	if len(rep.Said) > 0 {
+		res.public += "\nNote: PostgreSQL gave warnings. " + private
+		for _, w := range rep.Said {
+			res.text += "\nNote: " + strings.TrimSpace(w)
+		}
 	}
 	if problem != nil {
-		return m.ID, "", fmt.Errorf("%w\n%s", problem, text)
+		res.public = problem.Error() + "\n" + res.public
+		return res, fmt.Errorf("%w\n%s", problem, res.text)
 	}
-	return m.ID, text, nil
+	return res, nil
 }
 
 func (t *Tester) target() string { return filepath.Join(t.dir(), "copy") }

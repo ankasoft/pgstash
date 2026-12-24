@@ -204,6 +204,8 @@ func (s *splitter) abort() {
 	}
 }
 
+var errTooLarge = errors.New("manifest is too large")
+
 func (r *Repo) readSmall(ctx context.Context, key string) ([]byte, error) {
 	rc, err := r.Store.Open(ctx, key, 0)
 	if err != nil {
@@ -212,7 +214,7 @@ func (r *Repo) readSmall(ctx context.Context, key string) ([]byte, error) {
 	defer rc.Close()
 	b, err := io.ReadAll(io.LimitReader(rc, maxManifestSize+1))
 	if err == nil && len(b) > maxManifestSize {
-		err = errors.New("manifest is too large")
+		err = errTooLarge
 	}
 	return b, err
 }

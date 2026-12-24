@@ -252,6 +252,67 @@ func TestStorageOutageIsNotABadBackup(t *testing.T) {
 	}
 }
 
+// An old backup that can't be read says nothing about the newest one, unless that one
+// needs it.
+func TestOldBackupCannotBeRead(t *testing.T) {
+	f := newFixture(t)
+	old := f.publish(9*time.Hour, nil)
+	full := f.publish(5*time.Hour, nil)
+	f.publish(time.Hour, full)
+	f.quick = &repo.Repo{Store: &flaky{f.mem, old.ID}, ObjectSize: 1 << 20}
+	if _, err := f.Run(t.Context(), false); err != nil {
+		t.Error(err)
+	}
+	f.quick = &repo.Repo{Store: &flaky{f.mem, full.ID}, ObjectSize: 1 << 20}
+	if _, err := f.Run(t.Context(), false); err == nil || damaged(err) {
+		t.Error(err)
+	}
+}
+
+// What PostgreSQL says can contain data. It must not leave this machine.
+func TestDataStaysHere(t *testing.T) {
+	const secret = "card 4111"
+	f := newFixture(t)
+	f.publish(time.Hour, nil)
+	try := f.try
+	f.try = func(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o restore.Options, log *slog.Logger) (*restore.Report, error) {
+		rep, err := try(ctx, r, chain, o, log)
+		if err == nil {
+			rep.Said = []string{"WARNING: " + secret}
+			rep.Warnings = []string{"not everything was checked"}
+		}
+		return rep, err
+	}
+	check := func(want string) {
+		t.Helper()
+		for _, m := range f.mail.sent {
+			if strings.Contains(m.Text, secret) {
+				t.Errorf("sent: %s", m.Text)
+			}
+		}
+		if !strings.Contains(f.last(), want) || !strings.Contains(f.last(), "pgstash status prod") {
+			t.Error(f.last())
+		}
+	}
+	text, err := f.Run(t.Context(), true)
+	if err != nil || !strings.Contains(text, secret) || !strings.Contains(state.Load(Dir(f.drill)).Drill.Text, secret) {
+		t.Fatal(text, err)
+	}
+	check("not everything was checked")
+	f.fail = &restore.ServerError{Public: "a table is damaged", Err: &repo.DamagedError{Err: errors.New("ERROR: " + secret)}}
+	if _, err := f.Run(t.Context(), false); !damaged(err) || !strings.Contains(err.Error(), secret) {
+		t.Fatal(err)
+	}
+	check("a table is damaged")
+	f.fail = &restore.ServerError{Public: "no idea", Err: errors.New("ERROR: " + secret)}
+	for range patience {
+		if _, err := f.Run(t.Context(), false); err == nil || damaged(err) {
+			t.Fatal(err)
+		}
+	}
+	check("no idea")
+}
+
 func TestLeftoversAreAProblem(t *testing.T) {
 	f := newFixture(t)
 	f.publish(time.Hour, nil)

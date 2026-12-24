@@ -139,6 +139,7 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		return nil, err
 	}
 	byID, known := map[string]*Manifest{}, map[string]*Manifest{}
+	unread := map[Ref]bool{}
 	var good []*Manifest
 	for i, m := range ms {
 		if errs[i] == nil && known[m.ID] != nil {
@@ -147,6 +148,8 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		if errs[i] != nil {
 			s.Unread = s.Unread || found[i].ref.Class != ClassDump
 			s.Bad = append(s.Bad, BadBackup{found[i].key, errs[i]})
+			var u *UnreadError
+			unread[found[i].ref] = errors.As(errs[i], &u)
 			continue
 		}
 		known[m.ID] = m
@@ -170,6 +173,9 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 	}
 	for _, m := range good {
 		if err := checkChain(byID, m); err != nil {
+			if slices.ContainsFunc(m.Ancestors, func(a Ref) bool { return unread[a] }) {
+				err = &UnreadError{err}
+			}
 			s.Broken = append(s.Broken, m)
 			s.Bad = append(s.Bad, BadBackup{r.dir(m.Class, m.Server, m.ID) + ManifestName, err})
 			continue
@@ -237,6 +243,9 @@ func (r *Repo) load(ctx context.Context, ref Ref, key string, size int64) (*Mani
 		}
 	}
 	b, err := r.readSmall(ctx, key)
+	if errors.Is(err, errTooLarge) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, &UnreadError{err}
 	}

@@ -64,7 +64,7 @@ func fetchDump(ctx context.Context, r *repo.Repo, m *repo.Manifest, o Options, l
 		return nil, fmt.Errorf("backup %s is incomplete: %w", m.ID, err)
 	}
 	work := target + ".pgstash-partial"
-	unlock, err := prepare(ctx, work, o.Runner)
+	unlock, err := prepare(ctx, work, o.mark, o.Runner)
 	if err != nil {
 		return nil, err
 	}

@@ -33,6 +33,7 @@ func Try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 
 func try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (_ *Report, err error) {
 	m := chain[len(chain)-1]
+	o.mark = trialMark
 	f, err := fetch(ctx, r, chain, o, log)
 	if err != nil {
 		return nil, err
@@ -77,11 +78,19 @@ select format('copy (select * from only %s) to ''/dev/null''', oid::regclass) fr
 \gexec
 `
 
+// installCheck adds what the other checks need. A database that was upgraded from an old
+// version of PostgreSQL may have an old amcheck, which lacks some functions.
+const installCheck = `set client_min_messages = warning;
+create extension if not exists amcheck with schema pg_catalog;
+alter extension amcheck update;
+`
+
 // checkOtherIndexes is for a server that sorts text differently. Then only indexes
 // without text can be checked. Functions and conditions could compare text, too, so the
 // order of such an index is checked, but not whether rows are missing.
-const checkOtherIndexes = `select format('select bt_index_check(%L::regclass, %L)', i.indexrelid::regclass, i.indexprs is null and i.indpred is null)
+const checkOtherIndexes = `select format('select %I.bt_index_check(%L::regclass, %L)', n.nspname, i.indexrelid::regclass, i.indexprs is null and i.indpred is null)
  from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
+ join pg_extension e on e.extname = 'amcheck' join pg_namespace n on n.oid = e.extnamespace
  where a.amname = 'btree' and c.relkind = 'i' and c.relpersistence = 'p' and i.indisvalid and i.indisready
  and not exists (select from unnest(i.indcollation::oid[]) o where o not in (0, 'pg_catalog."C"'::regcollation, 'pg_catalog."POSIX"'::regcollation))
 \gexec
@@ -89,10 +98,16 @@ const checkOtherIndexes = `select format('select bt_index_check(%L::regclass, %L
 
 // sameOrder finds out whether text is sorted as on the original server. If not, a good
 // index looks damaged. The query fails if this machine lacks a collation, which means no.
+// It counts every collation that something in the database uses, because the condition or
+// the function of an index can depend on one that the index itself doesn't have. Built-in
+// ones, such as "unicode", are not in pg_depend.
 const sameOrder = `select not exists (select from pg_database where datname = current_database()
   and datcollversion is distinct from pg_database_collation_actual_version(oid))
- and not exists (select from pg_collation where oid in (select unnest(indcollation::oid[]) from pg_index)
-  and collversion is distinct from pg_collation_actual_version(oid) and collprovider in ('c','i'));
+ and not exists (select from pg_collation c where collprovider in ('c','i')
+  and (exists (select from pg_depend where refclassid = 'pg_collation'::regclass and refobjid = c.oid)
+   or exists (select from pg_attribute where attcollation = c.oid)
+   or c.oid < 12000 and exists (select from pg_index where (indexprs is not null or indpred is not null) and strpos(pg_get_indexdef(indexrelid), quote_ident(collname)) > 0))
+  and collversion is distinct from pg_collation_actual_version(oid));
 `
 
 func checkRelations(ctx context.Context, in pg.Instance, db string, rep *Report) error {
@@ -105,7 +120,10 @@ func checkRelations(ctx context.Context, in pg.Instance, db string, rep *Report)
 	if !same {
 		indexes = "--exclude-index=*"
 	}
-	out, err = in.Program(ctx, "pg_amcheck", db, "--install-missing", indexes)
+	if _, _, err := in.SQL(ctx, db, installCheck); err != nil {
+		return fmt.Errorf("install amcheck: %s", err) // not the backup's fault
+	}
+	out, err = in.Program(ctx, "pg_amcheck", db, indexes)
 	var e *exec.ExitError
 	if errors.As(err, &e) && e.ExitCode() == 2 { // it found something
 		return &repo.DamagedError{Err: errors.New(shorten(strings.TrimSpace(out), 1500))}
@@ -113,7 +131,7 @@ func checkRelations(ctx context.Context, in pg.Instance, db string, rep *Report)
 	if err != nil || same {
 		return err
 	}
-	rep.Warnings = append(rep.Warnings, fmt.Sprintf("the text indexes of database %q were not checked, because this Docker image sorts text differently from the original server. Set docker_image to the image of that server, or to one with the same system version", db))
+	rep.Warnings = append(rep.Warnings, fmt.Sprintf("the text indexes of database %q were not checked, and of its indexes with functions or conditions only the order, because this Docker image sorts text differently from the original server. Set docker_image to the image of that server, or to one with the same system version", db))
 	_, _, err = in.SQL(ctx, db, checkOtherIndexes)
 	return err
 }
@@ -125,9 +143,19 @@ func shorten(s string, n int) string {
 	return s
 }
 
+// ServerError is what a restored server or a program that read from it said. Its text may
+// contain data from the backup, so it must stay on this machine. Public may leave it.
+type ServerError struct {
+	Public string
+	Err    error
+}
+
+func (e *ServerError) Error() string { return e.Err.Error() }
+func (e *ServerError) Unwrap() error { return e.Err }
+
 // blameServer decides whether the backup or the Docker image is the reason why the
 // restored server didn't pass.
-func blameServer(err error, m *repo.Manifest) error {
+func blameServer(err error, m *repo.Manifest) *ServerError {
 	text := err.Error()
 	for _, s := range []string{
 		"could not access file", "could not load library", "is incompatible with the operating system", "incompatible with operating system", "not recognized by setlocale",
@@ -138,16 +166,21 @@ func blameServer(err error, m *repo.Manifest) error {
 			if m.Postgres.Image != "" {
 				hint += " The original server uses " + m.Postgres.Image
 			}
-			return fmt.Errorf("%w\n%s", errors.New(text), hint) // no longer the backup's fault
+			return &ServerError{hint, errors.New(text + "\n" + hint)} // no longer the backup's fault
 		}
 	}
 	var start *pg.StartError
 	var e *exec.ExitError
+	var bad *repo.DamagedError
 	switch {
 	case strings.Contains(text, "No space left"):
-		return errors.New(text)
-	case errors.As(err, &start), errors.As(err, &e) && e.ExitCode() == 3: // psql: an error in the script
-		return &repo.DamagedError{Err: err}
+		return &ServerError{"the disk is full", errors.New(text)}
+	case errors.As(err, &start):
+		return &ServerError{"the restored server did not start", &repo.DamagedError{Err: err}}
+	case errors.As(err, &bad):
+		return &ServerError{"the restored server has damaged data", err}
+	case errors.As(err, &e) && e.ExitCode() == 3: // psql: an error in the script
+		return &ServerError{"some of the restored data could not be read", &repo.DamagedError{Err: err}}
 	}
-	return err
+	return &ServerError{"the restored server could not be tested", err}
 }

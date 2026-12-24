@@ -47,6 +47,8 @@ type Options struct {
 	// NoStart stops after pg_verifybackup and leaves the files as they were on
 	// the original server.
 	NoStart bool
+
+	mark string // stagingMark by default
 }
 
 // Result describes a finished restore.
@@ -63,6 +65,8 @@ type Report struct {
 	Databases, Relations int
 	Rows                 int64
 	Warnings             []string
+	// Said is what PostgreSQL wrote while it read the data. It may contain some of it.
+	Said []string
 }
 
 // Run restores the last backup of a chain, which starts with a full backup. The
@@ -121,12 +125,20 @@ func fetch(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options,
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := prepare(ctx, work, o.Runner)
+	unlock, err := prepare(ctx, work, o.mark, o.Runner)
 	if err != nil {
 		return nil, err
 	}
 	clean := func() error {
 		defer unlock()
+		if o.mark == trialMark {
+			// Without the directory, nobody would look for the container again.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := o.Runner.Reap(ctx); err != nil {
+				return errors.Join(fmt.Errorf("the container of the test could not be deleted: %w", err), empty(work, o.mark))
+			}
+		}
 		if err := os.RemoveAll(work); err != nil {
 			return fmt.Errorf("the restored data could not be deleted: %w", err)
 		}
@@ -392,13 +404,13 @@ func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
 
 const partial = ".pgstash-partial" // added to the name of the working directory
 
-// RemoveAbandoned deletes what a killed restore into target left behind.
+// RemoveAbandoned deletes what a killed Try with this target left behind.
 func RemoveAbandoned(ctx context.Context, target string, r pg.Runner) error {
 	work := target + partial
 	if _, err := os.Lstat(work); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	unlock, err := prepare(ctx, work, r)
+	unlock, err := prepare(ctx, work, trialMark, r)
 	if err != nil {
 		return err
 	}
@@ -406,13 +418,31 @@ func RemoveAbandoned(ctx context.Context, target string, r pg.Runner) error {
 	return os.RemoveAll(work)
 }
 
+// empty deletes everything in a working directory but its mark.
+func empty(work, mark string) error {
+	es, err := os.ReadDir(work)
+	for _, e := range es {
+		if e.Name() != mark {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(work, e.Name())))
+		}
+	}
+	return err
+}
+
 // stagingMark is a file in every working directory. A directory without it was
 // not made by pgstash and is never removed.
 const stagingMark = ".pgstash-restore"
 
+// trialMark is the one of Try. A test must not delete what a real restore into the
+// same place left behind, and the other way round.
+const trialMark = ".pgstash-restore-test"
+
 // prepare creates and locks the working directory. Leftovers of a killed
 // restore are removed, but never those of one that is still running.
-func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err error) {
+func prepare(ctx context.Context, work, mark string, r pg.Runner) (unlock func(), err error) {
+	if mark == "" {
+		mark = stagingMark
+	}
 	busy := errors.New("another restore into this directory is running")
 	if d, err := os.Open(work); err == nil {
 		// Keep the lock until the new directory exists, so that two restores
@@ -433,9 +463,9 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 		if !os.SameFile(mine, now) {
 			return nil, busy
 		}
-		if _, err := os.Lstat(filepath.Join(work, stagingMark)); err != nil {
+		if _, err := os.Lstat(filepath.Join(work, mark)); err != nil {
 			if es, rerr := os.ReadDir(work); rerr != nil || len(es) > 0 {
-				return nil, fmt.Errorf("%s is in the way. pgstash didn't create it, so please move it away yourself", work)
+				return nil, fmt.Errorf("%s is in the way. It doesn't come from an earlier run of the same kind, so please move it away yourself", work)
 			}
 		}
 		if err := r.Reap(ctx); err != nil {
@@ -458,7 +488,7 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 		d.Close()
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(work, stagingMark), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(work, mark), nil, 0o600); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -723,26 +753,30 @@ func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owne
 		return nil, &repo.DamagedError{Err: fmt.Errorf("the restored server has system identifier %s, the backup says %s", got, m.Postgres.SystemIdentifier)}
 	}
 	rep := &Report{}
-	out, _, err = in.SQL(ctx, in.Database(), "select quote_ident(datname) from pg_database where not datallowconn and datname <> 'template0' order by datname;")
+	out, _, err = in.SQL(ctx, in.Database(), "select to_json(datname::text) from pg_database where not datallowconn and datname <> 'template0' order by datname;")
 	if err != nil {
 		return nil, err
 	}
 	for db := range strings.Lines(out) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("database %s was not read, because it doesn't allow connections", strings.TrimSpace(db)))
 	}
-	out, _, err = in.SQL(ctx, in.Database(), "select datname from pg_database where datallowconn order by datname;")
+	out, _, err = in.SQL(ctx, in.Database(), "select encode(textsend(datname::text), 'hex') from pg_database where datallowconn order by datname;")
 	if err != nil {
 		return nil, err
 	}
 	for db := range strings.Lines(out) {
-		db = strings.TrimSuffix(db, "\n")
+		name, err := hex.DecodeString(strings.TrimSpace(db)) // it may contain anything, even a new line
+		if err != nil {
+			return nil, err
+		}
+		db = string(name)
 		counts, warn, err := in.SQL(ctx, db, script)
 		if err != nil {
 			return nil, fmt.Errorf("read database %q: %w", db, err)
 		}
 		rep.Databases++
 		if warn != "" {
-			rep.Warnings = append(rep.Warnings, warn)
+			rep.Said = append(rep.Said, warn)
 		}
 		for c := range strings.Lines(counts) {
 			n, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(c), "COPY "), 10, 64)

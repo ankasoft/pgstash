@@ -78,6 +78,9 @@ func TestDrill(t *testing.T) {
 				"-c", "create function stop() returns event_trigger language plpgsql as $$ begin raise exception 'code from the backup'; end $$",
 				"-c", "create event trigger stop on login execute function stop()")
 			s.sql("create database \"dbname=template1\"")
+			s.sql("create database \"new\nline\"")
+			// amcheck is there already, but not where programs look for it, and it is old.
+			s.sql("create schema tools; create extension amcheck schema tools version '1.2'")
 			s.sql("create table parent(i int); create table child() inherits(parent)")
 			s.sql("alter database template1 allow_connections false")
 			s.sql("begin; lock table child in access exclusive mode; alter table child add y int; prepare transaction 'child'")
@@ -91,7 +94,7 @@ func TestDrill(t *testing.T) {
 				t.Errorf("status: %d\n%s", code, out)
 			}
 			code, out = s.drill("run")
-			if code != 0 || !strings.Contains(out, "(daily, 2 parts) opens") || !strings.Contains(out, "of 3 databases") || !strings.Contains(out, "database template1 was not read") {
+			if code != 0 || !strings.Contains(out, "(daily, 2 parts) opens") || !strings.Contains(out, "of 4 databases") || !strings.Contains(out, "database template1 was not read") {
 				t.Fatalf("%d\n%s", code, out)
 			}
 			if strings.Contains(out, "indexes of database") {
@@ -146,7 +149,7 @@ func TestDrillFindsDamage(t *testing.T) {
 	// What a killed test left behind goes away, even if the next one can't be done.
 	left := filepath.Join(s.dir, "drill", s.name, "copy.pgstash-partial")
 	os.MkdirAll(filepath.Join(left, "data"), 0o700)
-	os.WriteFile(filepath.Join(left, ".pgstash-restore"), nil, 0o600)
+	os.WriteFile(filepath.Join(left, ".pgstash-restore-test"), nil, 0o600)
 	if code, out = s.drill("drill", "--key", s.newKey()); code != 2 {
 		t.Errorf("%d\n%s", code, out)
 	}

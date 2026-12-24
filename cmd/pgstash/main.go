@@ -385,7 +385,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 		return nil
 	}
 	fmt.Printf("Read %d rows in %d tables of %d databases without errors.\n\n", res.Report.Rows, res.Report.Relations, res.Report.Databases)
-	for _, w := range res.Report.Warnings {
+	for _, w := range append(res.Report.Warnings, res.Report.Said...) {
 		fmt.Printf("PostgreSQL warned:\n%s\n\n", w)
 	}
 	fmt.Printf("Data directory:  %s\n", res.Dir)

@@ -28,6 +28,11 @@ func TestWaitReady(t *testing.T) {
 	if _, err = waitReady(t.Context(), running, func(context.Context, string) error { return errors.New(`FATAL:  role "x" does not exist`) }, log); err == nil || !strings.Contains(err.Error(), "doesn't accept connections") {
 		t.Error(err)
 	}
+	// A program that is missing in the image says nothing about the server.
+	refusedFor = 40 * time.Millisecond
+	if _, err = waitReady(t.Context(), running, func(context.Context, string) error { return errors.New("psql: executable file not found") }, log); err == nil || !strings.Contains(err.Error(), "executable file not found") {
+		t.Error(err)
+	}
 	ended := make(chan struct{})
 	close(ended)
 	var start *StartError

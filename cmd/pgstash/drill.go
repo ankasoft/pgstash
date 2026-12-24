@@ -88,6 +88,8 @@ func drillAll(ctx context.Context, c *config.Config, drills []config.Drill, only
 		var text string
 		if err == nil {
 			text, err = t.Run(ctx, onlyIfDue)
+		} else if cerr := drill.Clean(ctx, &drills[i]); cerr != nil {
+			err = fmt.Errorf("%w. What an interrupted test left behind could not be removed: %w", err, cerr)
 		}
 		if ctx.Err() != nil {
 			return exitError{noResult, errors.New("the test was stopped")}

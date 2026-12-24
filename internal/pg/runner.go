@@ -162,7 +162,8 @@ func serverArgs(o ServerOptions, socketDir string) []string {
 }
 
 // refusedFor is how long a running server may refuse connections. Recovery can take
-// hours, but then it says that it isn't ready yet.
+// hours, but then it says that it isn't ready yet. Anything else than a clear refusal,
+// such as no answer at all, may take ten times as long.
 var refusedFor = time.Minute
 
 // waitReady polls until the server accepts connections or exits, and returns the
@@ -171,7 +172,7 @@ func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx contex
 	var refused time.Time
 	for {
 		var errs []error
-		starting := false
+		starting, clear := false, true
 		for _, db := range maintenance {
 			ctx, cancel := context.WithTimeout(ctx, time.Minute)
 			err := ping(ctx, db)
@@ -181,13 +182,18 @@ func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx contex
 			}
 			errs = append(errs, err)
 			s := err.Error()
-			starting = starting || !strings.Contains(s, "FATAL:") || strings.Contains(s, "starting up") || strings.Contains(s, "not yet accepting") || strings.Contains(s, "recovery")
+			clear = clear && strings.Contains(s, "FATAL:")
+			starting = starting || strings.Contains(s, "starting up") || strings.Contains(s, "not yet accepting") || strings.Contains(s, "recovery")
+		}
+		limit := refusedFor
+		if !clear {
+			limit *= 10
 		}
 		if starting {
 			refused = time.Time{}
 		} else if refused.IsZero() {
 			refused = time.Now()
-		} else if time.Since(refused) > refusedFor {
+		} else if time.Since(refused) > limit {
 			return "", fmt.Errorf("the restored server runs, but doesn't accept connections: %w", errors.Join(errs...))
 		}
 		select {
