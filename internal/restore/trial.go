@@ -27,6 +27,11 @@ func Try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	watched, cancel := fsutil.WatchFree(ctx, existingParent(o.Target), o.MinFree)
 	defer cancel()
 	rep, err := try(watched, r, chain, o, log)
+	var said *ServerError
+	var bad *repo.DamagedError
+	if errors.As(err, &said) && errors.As(err, &bad) { // found before the disk was nearly full
+		return nil, err
+	}
 	if cause := context.Cause(watched); err != nil && ctx.Err() == nil && cause != nil {
 		return nil, fmt.Errorf("the test was stopped: %w", cause)
 	}
@@ -168,10 +173,11 @@ func sortOut(out, db string, rep *Report) error {
 		}
 		text, _, _ := strings.Cut(out[at[i][0]:end], "\nquery was:")
 		text = strings.TrimSpace(text)
+		title, _, _ := strings.Cut(text, "\n")
 		switch code := sqlState(text); {
-		case code == "" || corrupt(code): // a finding has no code
+		case code == "" && strings.Contains(title, `", block `), code != "" && corrupt(code): // rows of a table have no code
 			damage = append(damage, text)
-		case shortage(code):
+		case code == "" || shortage(code): // a lost connection has none either
 			failed = append(failed, text)
 		default:
 			unchecked = append(unchecked, text)

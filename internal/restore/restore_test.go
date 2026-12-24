@@ -245,17 +245,20 @@ func TestSortOut(t *testing.T) {
 		page     = "btree index \"app.public.bi\":\n    ERROR:  XX001: invalid page in block 2 of relation base/16384/16398\n    LOCATION:  WaitReadBuffers, bufmgr.c:1558\nquery was: SELECT 1\n"
 		row      = "heap table \"app.public.c\", block 1, offset 3:\n    data begins at offset 205 beyond the tuple length 79\n"
 		memory   = "btree index \"app.public.bi\":\n    ERROR:  53200: out of memory\n    DETAIL:  Failed on request of size 8.\nquery was: SELECT 1\n"
+		lost     = "heap table \"app.public.c\":\n    server closed the connection unexpectedly\n    \tThis probably means the server terminated abnormally\n"
 	)
 	for name, c := range map[string]struct {
 		out       string
 		bad, fail bool
 		warnings  int
 	}{
-		"function":  {function, false, false, 1},
-		"page":      {function + page, true, true, 0},
-		"row":       {row + memory, true, true, 0},
-		"memory":    {function + memory, false, true, 0},
-		"no answer": {"", false, true, 0},
+		"function":   {function, false, false, 1},
+		"page":       {function + page, true, true, 0},
+		"row":        {row + memory, true, true, 0},
+		"memory":     {function + memory, false, true, 0},
+		"no answer":  {"", false, true, 0},
+		"lost":       {lost, false, true, 0},
+		"page, lost": {page + lost, true, true, 0},
 	} {
 		rep := &Report{}
 		err := sortOut(c.out, "app", rep)
@@ -278,6 +281,8 @@ func TestWhoIsToBlame(t *testing.T) {
 		"does not start":    {&pg.StartError{Log: "PANIC: could not locate a valid checkpoint record", Code: 1}, true},
 		"Docker is gone":    {&pg.StartError{Log: "LOG: redo starts", Code: -1}, false},
 		"start was killed":  {&pg.StartError{Log: "LOG: redo starts", Code: 137}, false},
+		"out of memory, 2":  {&pg.StartError{Log: "LOG: startup process (PID 27) was terminated by signal 9: Killed", Code: 1}, false},
+		"crash":             {&pg.StartError{Log: "LOG: startup process (PID 27) was terminated by signal 11: Segmentation fault", Code: 1}, true},
 		"was stopped":       {&pg.StartError{Log: "LOG: received fast shutdown request", Code: 1}, false},
 		"other encoding":    {fmt.Errorf("psql failed: %w\nERROR:  22P05: character has no equivalent", exit("3")), false},
 		"damage, then full": {errors.Join(&repo.DamagedError{Err: errors.New("btree index")}, errors.New("No space left on device")), true},

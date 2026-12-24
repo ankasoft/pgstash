@@ -143,9 +143,10 @@ type StartError struct {
 	Code int // the exit status, or -1 if it is unknown
 }
 
-// ByItself reports whether the server gave up, and nobody stopped or killed it.
+// ByItself reports whether the server gave up, and nobody stopped or killed it. If
+// memory runs out, Linux may kill only the process that replays the WAL.
 func (e *StartError) ByItself() bool {
-	return e.Code > 0 && e.Code < 125 && !strings.Contains(e.Log, "shutdown request")
+	return e.Code > 0 && e.Code < 125 && !strings.Contains(e.Log, "shutdown request") && !strings.Contains(e.Log, "terminated by signal 9")
 }
 
 func (e *StartError) Error() string { return "the restored server did not start:\n" + e.Log }
