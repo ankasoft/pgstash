@@ -25,7 +25,9 @@ func TestWaitReady(t *testing.T) {
 	if db != "template1" || err != nil {
 		t.Error(db, err)
 	}
-	if _, err = waitReady(t.Context(), running, func(context.Context, string) error { return errors.New(`FATAL:  role "x" does not exist`) }, log); err == nil || !strings.Contains(err.Error(), "doesn't accept connections") {
+	if _, err = waitReady(t.Context(), running, func(context.Context, string) error {
+		return errors.New(`FATAL:  role "recovery" is not permitted to log in`)
+	}, log); err == nil || !strings.Contains(err.Error(), "doesn't accept connections") {
 		t.Error(err)
 	}
 	// A program that is missing in the image says nothing about the server.

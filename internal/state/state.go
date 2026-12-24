@@ -44,6 +44,10 @@ type Drill struct {
 	Backup   string    `json:"backup,omitempty"`   // the backup it was about
 	Text     string    `json:"text,omitempty"`     // the result in words
 	LastGood time.Time `json:"last_good,omitzero"` // the last test that passed
+
+	// What could not be delivered yet about a test that passed.
+	Message string `json:"message,omitempty"`
+	Ping    bool   `json:"ping,omitempty"`
 }
 
 // State is safe for concurrent use through its methods.

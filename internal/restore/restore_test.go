@@ -238,6 +238,34 @@ func TestWorkingDirectoryOfAnotherKind(t *testing.T) {
 	}
 }
 
+// The texts are from pg_amcheck 17 and 18.
+func TestSortOut(t *testing.T) {
+	const (
+		function = "btree index \"app.public.fi\":\n    ERROR:  42P01: relation \"public.lookup\" does not exist\n    LINE 1: SELECT 1 from public.lookup\nquery was: SELECT 1\nFROM x\n"
+		page     = "btree index \"app.public.bi\":\n    ERROR:  XX001: invalid page in block 2 of relation base/16384/16398\n    LOCATION:  WaitReadBuffers, bufmgr.c:1558\nquery was: SELECT 1\n"
+		row      = "heap table \"app.public.c\", block 1, offset 3:\n    data begins at offset 205 beyond the tuple length 79\n"
+		memory   = "btree index \"app.public.bi\":\n    ERROR:  53200: out of memory\n    DETAIL:  Failed on request of size 8.\nquery was: SELECT 1\n"
+	)
+	for name, c := range map[string]struct {
+		out       string
+		bad, fail bool
+		warnings  int
+	}{
+		"function":  {function, false, false, 1},
+		"page":      {function + page, true, true, 0},
+		"row":       {row + memory, true, true, 0},
+		"memory":    {function + memory, false, true, 0},
+		"no answer": {"", false, true, 0},
+	} {
+		rep := &Report{}
+		err := sortOut(c.out, "app", rep)
+		var d *repo.DamagedError
+		if errors.As(err, &d) != c.bad || (err != nil) != c.fail || len(rep.Warnings) != c.warnings || len(rep.Said) != c.warnings {
+			t.Errorf("%s: %v %+v", name, err, rep)
+		}
+	}
+}
+
 func TestWhoIsToBlame(t *testing.T) {
 	m := &repo.Manifest{Postgres: repo.Postgres{Image: "postgis/postgis:18"}}
 	bad := func(err error) bool { var d *repo.DamagedError; return errors.As(err, &d) }
@@ -249,6 +277,9 @@ func TestWhoIsToBlame(t *testing.T) {
 		"damaged page":      {fmt.Errorf("psql failed: %w\nERROR:  invalid page in block 3", exit("3")), true},
 		"does not start":    {&pg.StartError{Log: "PANIC: could not locate a valid checkpoint record"}, true},
 		"amcheck":           {&repo.DamagedError{Err: errors.New("btree index")}, true},
+		"out of memory":     {fmt.Errorf("psql failed: %w\nERROR:  53200: out of memory", exit("3")), false},
+		"damage with code":  {fmt.Errorf("psql failed: %w\npsql:x:3: ERROR:  XX001: invalid page in block 3", exit("3")), true},
+		"impossible value":  {fmt.Errorf("psql failed: %w\nERROR:  22008: timestamp out of range", exit("3")), true},
 		"missing extension": {fmt.Errorf("psql failed: %w\nERROR:  could not access file \"$libdir/postgis-3\"", exit("3")), false},
 		"missing locale":    {&pg.StartError{Log: `FATAL: database locale is incompatible with operating system`}, false},
 		"container killed":  {fmt.Errorf("psql failed: %w", exit("137")), false},

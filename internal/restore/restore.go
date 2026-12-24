@@ -469,6 +469,9 @@ func prepare(ctx context.Context, work, mark string, r pg.Runner) (unlock func()
 			}
 		}
 		if err := r.Reap(ctx); err != nil {
+			if mark == trialMark { // nobody needs this data. The mark makes the next test look for the container
+				err = errors.Join(err, empty(work, mark))
+			}
 			return nil, err
 		}
 		if err := os.RemoveAll(work); err != nil {
@@ -511,7 +514,7 @@ func blame(err error) error {
 func blameTool(err error) error {
 	var e *exec.ExitError // docker itself uses other codes than 1
 	if errors.As(err, &e) && e.ExitCode() == 1 && !strings.Contains(err.Error(), "No space left") {
-		return &repo.DamagedError{Err: err}
+		return &ServerError{"some files of the backup are damaged", &repo.DamagedError{Err: err}}
 	}
 	return err
 }

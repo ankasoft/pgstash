@@ -183,7 +183,7 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		s.Usable = append(s.Usable, m)
 	}
 	slices.SortFunc(s.Usable, func(a, b *Manifest) int {
-		if c := s.started(a).Compare(s.started(b)); c != 0 {
+		if c := s.Started(a.Ref()).Compare(s.Started(b.Ref())); c != 0 {
 			return c
 		}
 		return strings.Compare(a.ID, b.ID)
@@ -192,10 +192,10 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 	return s, nil
 }
 
-// started returns when a backup began. If the clock was ahead then, it is when
+// Started returns when a backup began. If the clock was ahead then, it is when
 // storage received the backup. Otherwise it would stay the newest one for long.
-func (s *Scan) started(m *Manifest) time.Time {
-	t, stored := IDTime(m.ID), s.Stored[m.Ref()]
+func (s *Scan) Started(ref Ref) time.Time {
+	t, stored := IDTime(ref.ID), s.Stored[ref]
 	if t.After(stored.Add(time.Minute)) {
 		return stored
 	}

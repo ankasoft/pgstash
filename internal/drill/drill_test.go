@@ -23,10 +23,16 @@ import (
 	"github.com/ankasoft/pgstash/internal/store"
 )
 
-type outbox struct{ sent []notify.Message }
+type outbox struct {
+	sent []notify.Message
+	down bool
+}
 
 func (o *outbox) Channels() []string { return []string{"test"} }
 func (o *outbox) Send(_ context.Context, m notify.Message) error {
+	if o.down {
+		return errors.New("no network")
+	}
 	o.sent = append(o.sent, m)
 	return nil
 }
@@ -311,6 +317,52 @@ func TestDataStaysHere(t *testing.T) {
 		}
 	}
 	check("no idea")
+}
+
+// Otherwise a monitor would report for a week that tests have stopped.
+func TestGoodNewsIsSentLater(t *testing.T) {
+	f := newFixture(t)
+	f.publish(time.Hour, nil)
+	ping := f.ping
+	f.mail.down = true
+	f.ping = func(context.Context, string) error { return errors.New("no network") }
+	if _, err := f.Run(t.Context(), true); err != nil || len(f.mail.sent) > 0 {
+		t.Fatal(err)
+	}
+	f.mail.down, f.ping = false, ping
+	for range 2 {
+		if text, err := f.Run(t.Context(), true); text != "" || err != nil || len(f.mail.sent) != 1 || f.pings != 1 || !strings.HasPrefix(f.last(), "ok: ") {
+			t.Fatal(text, err, f.pings, f.last())
+		}
+	}
+}
+
+// The test of an older backup can fail for any reason. The newest is still damaged.
+func TestDamageIsNotHidden(t *testing.T) {
+	f := newFixture(t)
+	f.publish(3*time.Hour, nil)
+	m := f.publish(time.Hour, nil)
+	f.mem.Delete(t.Context(), "full/prod/"+m.ID+"/"+restore.SmallestFile+".age.00001")
+	f.fail = errors.New("the key does not open it")
+	if _, err := f.Run(t.Context(), true); !damaged(err) || !strings.Contains(f.last(), "newer backup "+m.ID) || !strings.Contains(f.last(), "does not open") {
+		t.Fatal(err, f.last())
+	}
+}
+
+// The clock of the database server was a day ahead when it took the first one.
+func TestClockWasAhead(t *testing.T) {
+	now := time.Date(2026, 1, 6, 12, 0, 0, 0, time.UTC)
+	m := &repo.Manifest{ID: repo.NewID(now.Add(20 * time.Hour)), Class: repo.ClassFull, EndedAt: now.Add(20 * time.Hour)}
+	newer := repo.Ref{Class: repo.ClassFull, ID: repo.NewID(now.Add(-time.Hour))}
+	s := &repo.Scan{Usable: []*repo.Manifest{m}, Stored: map[repo.Ref]time.Time{m.Ref(): now.Add(-4 * time.Hour), newer: now.Add(-time.Hour)},
+		Bad: []repo.BadBackup{{Key: "full/prod/" + newer.ID + "/manifest.json", Err: &repo.UnreadError{Err: errors.New("503")}}}}
+	if _, err := Choose(s, now); err == nil || damaged(err) {
+		t.Error(err)
+	}
+	s.Bad, s.Stored[m.Ref()] = nil, now.Add(-30*time.Hour)
+	if _, err := Choose(s, now); !damaged(err) || !strings.Contains(err.Error(), "30 hours old") {
+		t.Error(err)
+	}
 }
 
 func TestLeftoversAreAProblem(t *testing.T) {

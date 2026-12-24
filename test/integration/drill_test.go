@@ -78,7 +78,13 @@ func TestDrill(t *testing.T) {
 				"-c", "create function stop() returns event_trigger language plpgsql as $$ begin raise exception 'code from the backup'; end $$",
 				"-c", "create event trigger stop on login execute function stop()")
 			s.sql("create database \"dbname=template1\"")
-			s.sql("create database \"new\nline\"")
+			if image != "postgres:19" { // which doesn't allow it
+				s.sql("create database \"new\nline\"")
+			} else {
+				s.sql("create database new_line")
+			}
+			// An index with a function that doesn't work any more is no damage.
+			s.sql("create table lookup(i int); create function broken(int) returns int immutable language plpgsql as $$ begin perform 1 from public.lookup; return $1; end $$; create index on pgbench_branches(broken(bid)); drop table lookup")
 			// amcheck is there already, but not where programs look for it, and it is old.
 			s.sql("create schema tools; create extension amcheck schema tools version '1.2'")
 			s.sql("create table parent(i int); create table child() inherits(parent)")
@@ -94,10 +100,10 @@ func TestDrill(t *testing.T) {
 				t.Errorf("status: %d\n%s", code, out)
 			}
 			code, out = s.drill("run")
-			if code != 0 || !strings.Contains(out, "(daily, 2 parts) opens") || !strings.Contains(out, "of 4 databases") || !strings.Contains(out, "database template1 was not read") {
+			if code != 0 || !strings.Contains(out, "(daily, 2 parts) opens") || !strings.Contains(out, "of 4 databases") || !strings.Contains(out, "database \"template1\" was not read") || !strings.Contains(out, "1 indexes of database \"postgres\" could not be checked") {
 				t.Fatalf("%d\n%s", code, out)
 			}
-			if strings.Contains(out, "indexes of database") {
+			if strings.Contains(out, "that can contain text") {
 				t.Errorf("about the indexes:\n%s", out)
 			}
 			s.expectDeleted()
@@ -108,7 +114,7 @@ func TestDrill(t *testing.T) {
 				t.Errorf("%d\n%s", code, out)
 			}
 			if strings.HasSuffix(image, "alpine") { // Debian sorts text differently
-				if code, out = s.drill("drill", "--docker-image", "postgres:18"); code != 0 || !strings.Contains(out, "text indexes of database") {
+				if code, out = s.drill("drill", "--docker-image", "postgres:18"); code != 0 || !strings.Contains(out, "that can contain text") {
 					t.Errorf("with another image: %d\n%s", code, out)
 				}
 			}

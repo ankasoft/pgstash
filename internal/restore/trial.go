@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ankasoft/pgstash/internal/backup"
@@ -69,7 +71,8 @@ func Discard(r io.Reader) error { _, err := io.Copy(io.Discard, r); return err }
 // copyTables reads every value of every table. Unlike count(*), it also notices when
 // a part of a long value is missing. Prepared transactions could hold a lock that makes
 // this wait forever, and nobody needs them in a copy that is deleted afterwards.
-const copyTables = `\set QUIET on
+const copyTables = `\set VERBOSITY verbose
+\set QUIET on
 select format('rollback prepared %L', gid) from pg_prepared_xacts where database = current_database()
 \gexec
 \set QUIET off
@@ -86,13 +89,20 @@ alter extension amcheck update;
 `
 
 // checkOtherIndexes is for a server that sorts text differently. Then only indexes
-// without text can be checked. Functions and conditions could compare text, too, so the
+// without text can be checked. Some types, such as jsonb and those made of several columns,
+// contain text without saying so, so only simple ones that come with PostgreSQL count.
+// Functions and conditions could compare text, too, so the
 // order of such an index is checked, but not whether rows are missing.
-const checkOtherIndexes = `select format('select %I.bt_index_check(%L::regclass, %L)', n.nspname, i.indexrelid::regclass, i.indexprs is null and i.indpred is null)
+const checkOtherIndexes = `\set VERBOSITY verbose
+select format('select %I.bt_index_check(%L::regclass, %L)', n.nspname, i.indexrelid::regclass, i.indexprs is null and i.indpred is null)
  from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
  join pg_extension e on e.extname = 'amcheck' join pg_namespace n on n.oid = e.extnamespace
  where a.amname = 'btree' and c.relkind = 'i' and c.relpersistence = 'p' and i.indisvalid and i.indisready
  and not exists (select from unnest(i.indcollation::oid[]) o where o not in (0, 'pg_catalog."C"'::regcollation, 'pg_catalog."POSIX"'::regcollation))
+ and not exists (select from unnest(i.indclass::oid[]) o where o >= 12000)
+ and not exists (select from pg_attribute k join pg_type t on t.oid = k.atttypid left join pg_type e on e.oid = t.typelem and t.typcategory = 'A'
+  where k.attrelid = i.indexrelid and (t.typtype = 'e' or e.typtype = 'e' or t.oid = 'cstring'::regtype
+   or t.oid < 12000 and t.typtype = 'b' and coalesce(e.typtype, 'b') = 'b' and t.oid not in ('jsonb'::regtype, 'jsonb[]'::regtype)) is not true)
 \gexec
 `
 
@@ -123,17 +133,74 @@ func checkRelations(ctx context.Context, in pg.Instance, db string, rep *Report)
 	if _, _, err := in.SQL(ctx, db, installCheck); err != nil {
 		return fmt.Errorf("install amcheck: %s", err) // not the backup's fault
 	}
-	out, err = in.Program(ctx, "pg_amcheck", db, indexes)
+	out, err = in.Program(ctx, "pg_amcheck", db, "--verbose", indexes) // with error codes
 	var e *exec.ExitError
 	if errors.As(err, &e) && e.ExitCode() == 2 { // it found something
-		return &repo.DamagedError{Err: errors.New(shorten(strings.TrimSpace(out), 1500))}
+		err = sortOut(out, db, rep)
 	}
 	if err != nil || same {
 		return err
 	}
-	rep.Warnings = append(rep.Warnings, fmt.Sprintf("the text indexes of database %q were not checked, and of its indexes with functions or conditions only the order, because this Docker image sorts text differently from the original server. Set docker_image to the image of that server, or to one with the same system version", db))
+	rep.Warnings = append(rep.Warnings, fmt.Sprintf("the indexes of database %q that can contain text were not checked, and of others with functions or conditions only the order, because this Docker image sorts text differently from the original server. Set docker_image to the image of that server, or to one with the same system version", db))
 	_, _, err = in.SQL(ctx, db, checkOtherIndexes)
 	return err
+}
+
+// complaint begins every entry in the output of pg_amcheck.
+var complaint = regexp.MustCompile(`(?m)^(heap table|btree index) "`)
+
+// sortOut decides what the complaints of pg_amcheck mean. It ends in the same way if it
+// finds damage, if the server is out of memory, and if a function that an index uses
+// doesn't work any more. The last one is no news for the original server.
+func sortOut(out, db string, rep *Report) error {
+	var damage, failed, unchecked []string
+	at := complaint.FindAllStringIndex(out, -1)
+	for i := range at {
+		end := len(out)
+		if i+1 < len(at) {
+			end = at[i+1][0]
+		}
+		text, _, _ := strings.Cut(out[at[i][0]:end], "\nquery was:")
+		text = strings.TrimSpace(text)
+		switch code := sqlState(text); {
+		case code == "" || corrupt(code): // a finding has no code
+			damage = append(damage, text)
+		case shortage(code):
+			failed = append(failed, text)
+		default:
+			unchecked = append(unchecked, text)
+		}
+	}
+	list := func(s []string) string { return shorten(strings.Join(s, "\n"), 1500) }
+	switch {
+	case len(damage) > 0:
+		return &repo.DamagedError{Err: errors.New(list(damage))}
+	case len(failed) > 0:
+		return errors.New(list(failed))
+	case len(unchecked) == 0:
+		return fmt.Errorf("unexpected output of pg_amcheck: %s", shorten(strings.TrimSpace(out), 1500))
+	}
+	rep.Warnings = append(rep.Warnings, fmt.Sprintf("%d indexes of database %q could not be checked, because something they use doesn't work, such as a function", len(unchecked), db))
+	rep.Said = append(rep.Said, list(unchecked))
+	return nil
+}
+
+var errorCode = regexp.MustCompile(`(?m)^[^\n"]*(?:ERROR|FATAL|PANIC):  ([0-9A-Z]{5}): `)
+
+// sqlState returns the code of the first error in a text by PostgreSQL.
+func sqlState(text string) string {
+	if m := errorCode.FindStringSubmatch(text); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// corrupt is about internal errors, damaged data, and files that are missing.
+func corrupt(code string) bool { return strings.HasPrefix(code, "XX") || code == "58P01" }
+
+// shortage is about memory, the disk, a server that is shut down, and lost connections.
+func shortage(code string) bool {
+	return slices.Contains([]string{"53", "57", "58", "08"}, code[:2]) && !corrupt(code)
 }
 
 func shorten(s string, n int) string {
@@ -180,6 +247,10 @@ func blameServer(err error, m *repo.Manifest) *ServerError {
 	case errors.As(err, &bad):
 		return &ServerError{"the restored server has damaged data", err}
 	case errors.As(err, &e) && e.ExitCode() == 3: // psql: an error in the script
+		// Class 22 is about values that make no sense.
+		if code := sqlState(text); code != "" && !corrupt(code) && !strings.HasPrefix(code, "22") {
+			break
+		}
 		return &ServerError{"some of the restored data could not be read", &repo.DamagedError{Err: err}}
 	}
 	return &ServerError{"the restored server could not be tested", err}

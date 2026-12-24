@@ -238,7 +238,7 @@ sudo pgstash status
 
 You get a message after each weekly test. `pgstash drill` ends with status 0 if the backup is good, 1 if it is bad, and 2 if the test could not be done, for example because the disk is too small. It also fails if the newest backup is damaged or more than a day old.
 
-A test that passed says in a note what it could not check: databases that don't allow connections, and some indexes if the Docker image sorts text differently from your server. Error messages of PostgreSQL can contain data, so they are never sent. You find them on the second machine with `sudo pgstash status`.
+A test that passed says in a note what it could not check: databases that don't allow connections, indexes with a function that doesn't work any more, and some indexes if the Docker image sorts text differently from your server. Error messages of PostgreSQL can contain data, so they are never sent. Names of databases are. You find them on the second machine with `sudo pgstash status`.
 
 **This machine can read all your backups. Protect it like the database server**, and use an encrypted disk: the restored data is on it during the test. Give it storage credentials that can only read, so that nobody can delete backups from there.
 

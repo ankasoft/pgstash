@@ -134,7 +134,7 @@ var maintenance = []string{"postgres", "template1"}
 // someone connects.
 const sessionOptions = "PGOPTIONS=-c event_triggers=off -c session_preload_libraries= -c local_preload_libraries=" +
 	" -c statement_timeout=0 -c transaction_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0" +
-	" -c default_transaction_read_only=off"
+	" -c default_transaction_read_only=off -c lc_messages=C"
 
 // StartError means that a restored server ended before it accepted connections.
 type StartError struct{ Log string }
@@ -183,7 +183,7 @@ func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx contex
 			errs = append(errs, err)
 			s := err.Error()
 			clear = clear && strings.Contains(s, "FATAL:")
-			starting = starting || strings.Contains(s, "starting up") || strings.Contains(s, "not yet accepting") || strings.Contains(s, "recovery")
+			starting = starting || strings.Contains(s, "FATAL:  the database system is ")
 		}
 		limit := refusedFor
 		if !clear {

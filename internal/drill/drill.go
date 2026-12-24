@@ -145,6 +145,7 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 	st := state.Load(t.dir())
 	desk := &alert.Desk{Server: t.drill.Server, State: st, Notify: t.notify, Log: t.log, Now: t.now}
 	desk.CatchUp(ctx)
+	t.deliver(ctx, desk)
 	// Before anything else can fail: this is unencrypted data.
 	if err := t.clean(ctx); err != nil {
 		err = fmt.Errorf("remove what an interrupted test left behind: %w", err)
@@ -174,7 +175,7 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 		desk.Failed(ctx, KindNoTest, fmt.Sprintf("%s: the restore test could not be done, so nothing is known about the backups. pgstash tries again every hour.\n%s", name, res.public), err, patience)
 		return "", err
 	}
-	// People hear about the result before the test counts as done. If this machine goes
+	// People hear about a bad backup before the test counts as done. If this machine goes
 	// down in between, the test runs again.
 	if err != nil {
 		res.text = err.Error()
@@ -184,19 +185,15 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 		desk.Worked(ctx, KindBad)
 	}
 	desk.Worked(ctx, KindNoTest)
-	if err == nil && onlyIfDue {
-		desk.Tell(ctx, "ok", name+": the restore test passed.\n"+res.public)
-	}
-	if err == nil && t.drill.PingURL != "" {
-		if err := t.ping(ctx, t.drill.PingURL); err != nil {
-			t.log.Warn("could not send the ping", "error", err)
-		}
-	}
 	if serr := st.Change(func() {
 		d := st.Drill
 		d.Finished, d.Good, d.Backup, d.Text = t.now(), err == nil, res.id, res.text
 		if d.Good {
 			d.LastGood = d.Finished
+		}
+		d.Ping, d.Message = d.Good && t.drill.PingURL != "", ""
+		if d.Good && onlyIfDue && len(t.notify.Channels()) > 0 {
+			d.Message = name + ": the restore test passed.\n" + res.public
 		}
 	}); serr != nil {
 		return "", errors.Join(err, serr)
@@ -204,7 +201,34 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 	if err != nil {
 		return "", err
 	}
+	t.deliver(ctx, desk)
 	return res.text, nil
+}
+
+// deliver sends the good news. What doesn't get through is sent again next time.
+func (t *Tester) deliver(ctx context.Context, desk *alert.Desk) {
+	d := desk.State.Drill
+	if d == nil || d.Message == "" && !d.Ping {
+		return
+	}
+	told := d.Message != "" && desk.Tell(ctx, "ok", d.Message)
+	pinged := false
+	if t.drill.PingURL == "" { // not any more
+		pinged = true
+	} else if d.Ping {
+		err := t.ping(ctx, t.drill.PingURL)
+		if pinged = err == nil; err != nil {
+			t.log.Warn("could not send the ping", "error", err)
+		}
+	}
+	if err := desk.State.Change(func() {
+		if told {
+			d.Message = ""
+		}
+		d.Ping = d.Ping && !pinged
+	}); err != nil {
+		t.log.Error("could not save the state", "error", err)
+	}
 }
 
 func (t *Tester) docker(ctx context.Context, m *repo.Manifest, scope string) (pg.Runner, error) {
@@ -233,14 +257,13 @@ func Image(d *config.Drill, m *repo.Manifest) string {
 // a newer one can't be used, or that there is none that is recent.
 func Choose(s *repo.Scan, now time.Time) (chain []*repo.Manifest, problem error) {
 	ms := repo.Physical(s.Usable)
-	newest := ""
-	if len(ms) > 0 {
-		newest = ms[len(ms)-1].ID
-	}
 	var unread, bad error
 	for _, b := range s.Bad {
 		class, id, ok := b.Location()
-		if !ok || class == repo.ClassDump || id <= newest { // IDs start with the time
+		if !ok || class == repo.ClassDump {
+			continue
+		}
+		if len(ms) > 0 && !s.Started(repo.Ref{Class: class, ID: id}).After(s.Started(ms[len(ms)-1].Ref())) {
 			continue
 		}
 		var u *repo.UnreadError
@@ -261,7 +284,11 @@ func Choose(s *repo.Scan, now time.Time) (chain []*repo.Manifest, problem error)
 		problem = &repo.DamagedError{Err: bad}
 	}
 	m := ms[len(ms)-1]
-	if age := now.Sub(m.EndedAt); problem == nil && age > maxAge {
+	ended := m.EndedAt
+	if stored := s.Stored[m.Ref()]; ended.After(stored) { // the clock of the server was ahead
+		ended = stored
+	}
+	if age := now.Sub(ended); problem == nil && age > maxAge {
 		problem = &repo.DamagedError{Err: fmt.Errorf("the newest backup is %d hours old. Is the database server still taking backups?", int(age.Hours()))}
 	}
 	chain, err := repo.Chain(ms, m)
@@ -314,12 +341,12 @@ func (t *Tester) test(ctx context.Context) (res result, err error) {
 		var bad *repo.DamagedError
 		if errors.As(err, &bad) {
 			if gone := t.gone(ctx, chain); gone != nil {
-				return result{}, gone
+				res, err = result{public: gone.Error()}, gone
 			}
-			if problem != nil {
-				res.public += "\n" + problem.Error()
-				err = errors.Join(err, problem)
-			}
+		}
+		if problem != nil { // which is bad enough, even if this test could not be done
+			res.public = problem.Error() + "\n" + res.public
+			err = errors.Join(problem, err)
 		}
 		return res, err
 	}
