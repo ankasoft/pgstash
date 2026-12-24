@@ -190,7 +190,7 @@ The timer starts pgstash every 15 minutes. If nothing is due, it reads a few sma
 Not included in physical backups:
 
 - The content of `UNLOGGED` tables, which PostgreSQL leaves out. `pgstash status` names the databases that have some. Add a dump if you need it.
-- TLS certificates and keys, and anything else outside the data directory. After v0.1.0-alpha, configuration files such as those in `/etc/postgresql` are included. A restore puts them in a directory of their own, `config.from-backup`, and doesn't use them.
+- TLS certificates and keys, and anything else outside the data directory. Since v0.1.1-alpha, configuration files such as those in `/etc/postgresql` are included. A restore puts them in a directory of their own, `config.from-backup`, and doesn't use them.
 
 A full backup is the only one that puts real load on the server. It is taken at night only. While it uploads, small backups go on.
 
