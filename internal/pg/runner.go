@@ -5,6 +5,7 @@ package pg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -61,6 +62,8 @@ type Instance interface {
 	// Program runs another client program of PostgreSQL. Its output is returned
 	// even if it fails.
 	Program(ctx context.Context, name, database string, args ...string) (out string, err error)
+	// Database returns the name of one that accepts connections.
+	Database() string
 	// Stop shuts the server down cleanly. Kill is safe to call afterwards.
 	Stop(ctx context.Context) error
 	Kill()
@@ -116,8 +119,15 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), toolError(ctx, name+" "+args[0], err, errs.String())
 }
 
-// AnyDatabase exists on practically every server. Someone may have removed postgres.
-const AnyDatabase = "template1"
+// ConnInfo names a database safely. Programs take a plain name that contains "=" for a
+// connection string, and could end up in another database.
+func ConnInfo(database string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(database) + "'"
+}
+
+// maintenance databases exist on nearly every server, but one of them may have been
+// removed or closed.
+var maintenance = []string{"postgres", "template1"}
 
 // sessionOptions win over settings that the backup has for a database or a role. A
 // time limit would end a long read, and code from the backup must not run just because
@@ -151,17 +161,40 @@ func serverArgs(o ServerOptions, socketDir string) []string {
 	return args
 }
 
-// waitReady polls until the server accepts connections or exits.
-func waitReady(ctx context.Context, exited <-chan struct{}, ping func() error, log func() string) error {
+// refusedFor is how long a running server may refuse connections. Recovery can take
+// hours, but then it says that it isn't ready yet.
+var refusedFor = time.Minute
+
+// waitReady polls until the server accepts connections or exits, and returns the
+// database that did.
+func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx context.Context, database string) error, log func() string) (string, error) {
+	var refused time.Time
 	for {
-		if ping() == nil {
-			return nil
+		var errs []error
+		starting := false
+		for _, db := range maintenance {
+			ctx, cancel := context.WithTimeout(ctx, time.Minute)
+			err := ping(ctx, db)
+			cancel()
+			if err == nil {
+				return db, nil
+			}
+			errs = append(errs, err)
+			s := err.Error()
+			starting = starting || !strings.Contains(s, "FATAL:") || strings.Contains(s, "starting up") || strings.Contains(s, "not yet accepting") || strings.Contains(s, "recovery")
+		}
+		if starting {
+			refused = time.Time{}
+		} else if refused.IsZero() {
+			refused = time.Now()
+		} else if time.Since(refused) > refusedFor {
+			return "", fmt.Errorf("the restored server runs, but doesn't accept connections: %w", errors.Join(errs...))
 		}
 		select {
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return "", context.Cause(ctx)
 		case <-exited:
-			return &StartError{log()}
+			return "", &StartError{log()}
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

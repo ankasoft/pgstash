@@ -22,6 +22,13 @@ type BadBackup struct {
 	Err error
 }
 
+// UnreadError means that a manifest could not be downloaded, so nothing is known about
+// that backup.
+type UnreadError struct{ Err error }
+
+func (e *UnreadError) Error() string { return e.Err.Error() }
+func (e *UnreadError) Unwrap() error { return e.Err }
+
 // Location returns the class and ID in the key of a bad backup.
 func (b BadBackup) Location() (class, id string, ok bool) {
 	p := strings.Split(b.Key, "/")
@@ -231,7 +238,7 @@ func (r *Repo) load(ctx context.Context, ref Ref, key string, size int64) (*Mani
 	}
 	b, err := r.readSmall(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, &UnreadError{err}
 	}
 	m, err := parse(b)
 	if err == nil && r.CacheDir != "" {

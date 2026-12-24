@@ -89,8 +89,8 @@ type fetched struct {
 	target string // where it should go
 	data   string // where it is
 	owner  pg.Owner
-	files  []string // configuration that nothing uses
-	close  func()   // removes what is still in the working directory
+	files  []string     // configuration that nothing uses
+	close  func() error // removes what is still in the working directory
 }
 
 func fetch(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (_ *fetched, err error) {
@@ -107,7 +107,7 @@ func fetch(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options,
 		return nil, err
 	}
 	target = filepath.Join(parent, filepath.Base(target))
-	work := target + ".pgstash-partial"
+	work := target + partial
 
 	if err := checkSpace(parent, chain, o.MinFree); err != nil {
 		return nil, err
@@ -125,10 +125,16 @@ func fetch(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options,
 	if err != nil {
 		return nil, err
 	}
-	clean := func() { os.RemoveAll(work); unlock() }
+	clean := func() error {
+		defer unlock()
+		if err := os.RemoveAll(work); err != nil {
+			return fmt.Errorf("the restored data could not be deleted: %w", err)
+		}
+		return nil
+	}
 	defer func() {
 		if err != nil {
-			clean()
+			err = errors.Join(err, clean())
 		}
 	}()
 
@@ -382,6 +388,22 @@ func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
 		return fmt.Errorf("restoring needs about %s plus a reserve of %s, but only %s is free in %s", fsutil.Size(need), fsutil.Size(minFree), fsutil.Size(free), dir)
 	}
 	return nil
+}
+
+const partial = ".pgstash-partial" // added to the name of the working directory
+
+// RemoveAbandoned deletes what a killed restore into target left behind.
+func RemoveAbandoned(ctx context.Context, target string, r pg.Runner) error {
+	work := target + partial
+	if _, err := os.Lstat(work); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	unlock, err := prepare(ctx, work, r)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return os.RemoveAll(work)
 }
 
 // stagingMark is a file in every working directory. A directory without it was
@@ -667,7 +689,7 @@ begin
  end loop;
 end $$;
 set enable_indexscan = off; set enable_indexonlyscan = off; set enable_bitmapscan = off;
-select format('select count(*) from %s', oid::regclass) from pg_class
+select format('select count(*) from only %s', oid::regclass) from pg_class
  where relkind in ('r','m','t') and relpersistence = 'p' and relispopulated
  and not exists (select from pg_locks where relation = pg_class.oid and mode = 'AccessExclusiveLock' and pid is null
   and database = (select oid from pg_database where datname = current_database()))
@@ -686,25 +708,32 @@ func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owne
 		return nil, err
 	}
 	defer in.Kill()
-	out, _, err := in.SQL(ctx, pg.AnyDatabase, "show data_directory;")
+	out, _, err := in.SQL(ctx, in.Database(), "show data_directory;")
 	if err != nil {
 		return nil, err
 	}
 	if got := strings.TrimSpace(out); got != dir {
 		return nil, fmt.Errorf("the restored server opened %q instead of %q", got, dir)
 	}
-	out, _, err = in.SQL(ctx, pg.AnyDatabase, "select system_identifier from pg_control_system();")
+	out, _, err = in.SQL(ctx, in.Database(), "select system_identifier from pg_control_system();")
 	if err != nil {
 		return nil, err
 	}
 	if got := strings.TrimSpace(out); got != m.Postgres.SystemIdentifier {
 		return nil, &repo.DamagedError{Err: fmt.Errorf("the restored server has system identifier %s, the backup says %s", got, m.Postgres.SystemIdentifier)}
 	}
-	out, _, err = in.SQL(ctx, pg.AnyDatabase, "select datname from pg_database where datallowconn order by datname;")
+	rep := &Report{}
+	out, _, err = in.SQL(ctx, in.Database(), "select quote_ident(datname) from pg_database where not datallowconn and datname <> 'template0' order by datname;")
 	if err != nil {
 		return nil, err
 	}
-	rep := &Report{}
+	for db := range strings.Lines(out) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("database %s was not read, because it doesn't allow connections", strings.TrimSpace(db)))
+	}
+	out, _, err = in.SQL(ctx, in.Database(), "select datname from pg_database where datallowconn order by datname;")
+	if err != nil {
+		return nil, err
+	}
 	for db := range strings.Lines(out) {
 		db = strings.TrimSuffix(db, "\n")
 		counts, warn, err := in.SQL(ctx, db, script)

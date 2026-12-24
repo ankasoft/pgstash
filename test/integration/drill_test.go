@@ -77,6 +77,10 @@ func TestDrill(t *testing.T) {
 				"-c", "alter database \"other db\" set statement_timeout = '1ms'", "-c", "alter database \"other db\" set default_transaction_read_only = on",
 				"-c", "create function stop() returns event_trigger language plpgsql as $$ begin raise exception 'code from the backup'; end $$",
 				"-c", "create event trigger stop on login execute function stop()")
+			s.sql("create database \"dbname=template1\"")
+			s.sql("create table parent(i int); create table child() inherits(parent)")
+			s.sql("alter database template1 allow_connections false")
+			s.sql("begin; lock table child in access exclusive mode; alter table child add y int; prepare transaction 'child'")
 			s.backupClass("daily")
 
 			code, out := s.drill("check")
@@ -87,11 +91,10 @@ func TestDrill(t *testing.T) {
 				t.Errorf("status: %d\n%s", code, out)
 			}
 			code, out = s.drill("run")
-			if code != 0 || !strings.Contains(out, "(daily, 2 parts) opens") {
+			if code != 0 || !strings.Contains(out, "(daily, 2 parts) opens") || !strings.Contains(out, "of 3 databases") || !strings.Contains(out, "database template1 was not read") {
 				t.Fatalf("%d\n%s", code, out)
 			}
-			// Alpine and Debian sort text differently.
-			if alpine := strings.HasSuffix(image, "alpine"); strings.Contains(out, "indexes of database") != alpine {
+			if strings.Contains(out, "indexes of database") {
 				t.Errorf("about the indexes:\n%s", out)
 			}
 			s.expectDeleted()
@@ -101,8 +104,10 @@ func TestDrill(t *testing.T) {
 			if code, out = s.drill("run"); code != 0 || out != "" { // not due any more
 				t.Errorf("%d\n%s", code, out)
 			}
-			if code, out = s.drill("drill", "--docker-image", image); code != 0 || strings.Contains(out, "indexes of database") {
-				t.Errorf("with the same image: %d\n%s", code, out)
+			if strings.HasSuffix(image, "alpine") { // Debian sorts text differently
+				if code, out = s.drill("drill", "--docker-image", "postgres:18"); code != 0 || !strings.Contains(out, "text indexes of database") {
+					t.Errorf("with another image: %d\n%s", code, out)
+				}
 			}
 		})
 	}
@@ -138,6 +143,14 @@ func TestDrillFindsDamage(t *testing.T) {
 	if code, out = s.drill("drill", "--key", s.newKey()); code != 2 || !strings.Contains(out, "does not open the backup") {
 		t.Errorf("wrong key: %d\n%s", code, out)
 	}
+	// What a killed test left behind goes away, even if the next one can't be done.
+	left := filepath.Join(s.dir, "drill", s.name, "copy.pgstash-partial")
+	os.MkdirAll(filepath.Join(left, "data"), 0o700)
+	os.WriteFile(filepath.Join(left, ".pgstash-restore"), nil, 0o600)
+	if code, out = s.drill("drill", "--key", s.newKey()); code != 2 {
+		t.Errorf("%d\n%s", code, out)
+	}
+	s.expectDeleted()
 	if code, out = s.drill("check"); code != 0 {
 		t.Errorf("check: %d\n%s", code, out)
 	}

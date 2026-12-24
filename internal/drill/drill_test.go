@@ -3,6 +3,7 @@ package drill
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -40,6 +41,7 @@ type fixture struct {
 	clock time.Time
 	tried []string // IDs
 	fail  error
+	dirty error // what cleaning up returns
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -55,6 +57,7 @@ func newFixture(t *testing.T) *fixture {
 	f.Tester = &Tester{drill: d, repo: r, quick: r, log: slog.New(slog.DiscardHandler), notify: f.mail,
 		now:   func() time.Time { return f.clock },
 		image: func(context.Context, *repo.Manifest, string) (pg.Runner, error) { return nil, nil },
+		clean: func(context.Context) error { return f.dirty },
 		ping:  func(context.Context, string) error { f.pings++; return nil },
 		try: func(_ context.Context, _ *repo.Repo, chain []*repo.Manifest, _ restore.Options, _ *slog.Logger) (*restore.Report, error) {
 			f.tried = append(f.tried, chain[len(chain)-1].ID)
@@ -217,8 +220,44 @@ func TestImageIsNotTakenFromTheBackup(t *testing.T) {
 	if got := Image(&config.Drill{}, m); got != "postgres:18" {
 		t.Error(got)
 	}
+	m.Postgres.Image = "evil:18-alpine"
+	if got := Image(&config.Drill{}, m); got != "postgres:18-alpine" {
+		t.Error(got)
+	}
 	if got := Image(&config.Drill{DockerImage: "postgis/postgis:18-3.6"}, m); got != "postgis/postgis:18-3.6" {
 		t.Error(got)
+	}
+}
+
+// flaky can't open some objects for a while.
+type flaky struct {
+	store.Store
+	down string
+}
+
+func (f *flaky) Open(ctx context.Context, key string, off int64) (io.ReadCloser, error) {
+	if f.down != "" && strings.Contains(key, f.down) {
+		return nil, errors.New("status 503")
+	}
+	return f.Store.Open(ctx, key, off)
+}
+
+func TestStorageOutageIsNotABadBackup(t *testing.T) {
+	f := newFixture(t)
+	f.publish(2*time.Hour, nil)
+	m := f.publish(time.Hour, nil)
+	f.quick = &repo.Repo{Store: &flaky{f.mem, m.ID}, ObjectSize: 1 << 20}
+	if _, err := f.Run(t.Context(), true); err == nil || damaged(err) || !strings.Contains(err.Error(), "503") {
+		t.Fatal(err)
+	}
+}
+
+func TestLeftoversAreAProblem(t *testing.T) {
+	f := newFixture(t)
+	f.publish(time.Hour, nil)
+	f.dirty = errors.New("busy")
+	if _, err := f.Run(t.Context(), true); err == nil || damaged(err) || len(f.tried) > 0 {
+		t.Fatal(err)
 	}
 }
 

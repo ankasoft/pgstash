@@ -59,6 +59,7 @@ type Tester struct {
 	image func(ctx context.Context, m *repo.Manifest, scope string) (pg.Runner, error)
 	try   func(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o restore.Options, log *slog.Logger) (*restore.Report, error)
 	ping  func(ctx context.Context, url string) error
+	clean func(ctx context.Context) error
 }
 
 // New prepares the test of one server.
@@ -81,6 +82,9 @@ func New(c *config.Config, d *config.Drill, log *slog.Logger) (*Tester, error) {
 	}
 	t := &Tester{drill: d, repo: r, quick: quick, log: log.With("server", d.Server), notify: n, now: time.Now, try: restore.Try, ping: notify.Ping}
 	t.image = t.docker
+	t.clean = func(ctx context.Context) error {
+		return restore.RemoveAbandoned(ctx, t.target(), &pg.Docker{Scope: t.scope()})
+	}
 	return t, nil
 }
 
@@ -136,6 +140,12 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 	st := state.Load(t.dir())
 	desk := &alert.Desk{Server: t.drill.Server, State: st, Notify: t.notify, Log: t.log, Now: t.now}
 	desk.CatchUp(ctx)
+	// Before anything else can fail: this is unencrypted data.
+	if err := t.clean(ctx); err != nil {
+		err = fmt.Errorf("remove what an interrupted test left behind: %w", err)
+		desk.Failed(ctx, KindNoTest, t.drill.Server+": "+err.Error(), err, patience)
+		return "", err
+	}
 	if onlyIfDue && !Due(t.drill, st.Drill, t.now()) {
 		return "", nil
 	}
@@ -159,10 +169,16 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 		desk.Failed(ctx, KindNoTest, fmt.Sprintf("%s: the restore test could not be done, so nothing is known about the backups. pgstash tries again every hour.\n%v", name, err), err, patience)
 		return "", err
 	}
-	desk.Worked(ctx, KindNoTest)
+	// People hear about a bad backup before the test counts as done. If this machine
+	// goes down in between, the test runs again.
 	if err != nil {
 		text = err.Error()
+		t.log.Error("the restore test found a problem", "backup", id, "error", err)
+		desk.Failed(ctx, KindBad, fmt.Sprintf("%s: THE RESTORE TEST FAILED.\n%v\n\nTake a new full backup on the database server: pgstash backup %s\nThen test it here: pgstash drill %s", name, err, name, name), err, 1)
+	} else {
+		desk.Worked(ctx, KindBad)
 	}
+	desk.Worked(ctx, KindNoTest)
 	if serr := st.Change(func() {
 		d := st.Drill
 		d.Finished, d.Good, d.Backup, d.Text = t.now(), err == nil, id, text
@@ -173,11 +189,8 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 		return "", errors.Join(err, serr)
 	}
 	if err != nil {
-		t.log.Error("the restore test found a problem", "backup", id, "error", err)
-		desk.Failed(ctx, KindBad, fmt.Sprintf("%s: THE RESTORE TEST FAILED.\n%v\n\nTake a new full backup on the database server: pgstash backup %s\nThen test it here: pgstash drill %s", name, err, name, name), err, 1)
 		return "", err
 	}
-	desk.Worked(ctx, KindBad)
 	if onlyIfDue {
 		desk.Tell(ctx, "ok", name+": the restore test passed.\n"+text)
 	}
@@ -198,18 +211,28 @@ func (t *Tester) docker(ctx context.Context, m *repo.Manifest, scope string) (pg
 	return d, pg.CheckVersion(ctx, d, m.Postgres.Major(), false)
 }
 
-// Image returns the Docker image for testing m. It never comes from the backup, which
-// someone else may have written.
+// Image returns the Docker image for testing m. The backup, which someone else may have
+// written, only decides between the two official ones. They sort text differently.
 func Image(d *config.Drill, m *repo.Manifest) string {
 	if d.DockerImage != "" {
 		return d.DockerImage
 	}
-	return fmt.Sprintf("postgres:%d", m.Postgres.Major())
+	image := fmt.Sprintf("postgres:%d", m.Postgres.Major())
+	if strings.Contains(m.Postgres.Image, "alpine") {
+		image += "-alpine"
+	}
+	return image
 }
 
 // Choose returns the newest physical backup with everything it needs. problem says why
 // a newer one can't be used, or that there is none that is recent.
 func Choose(s *repo.Scan, now time.Time) (chain []*repo.Manifest, problem error) {
+	for _, b := range s.Bad {
+		var u *repo.UnreadError
+		if class, _, _ := b.Location(); class != repo.ClassDump && errors.As(b.Err, &u) {
+			return nil, fmt.Errorf("%s: %w", b.Key, b.Err) // storage has a problem, not the backup
+		}
+	}
 	ms := repo.Physical(s.Usable)
 	if len(ms) == 0 {
 		if len(s.Bad) > 0 {
@@ -278,12 +301,17 @@ func (t *Tester) test(ctx context.Context) (id, text string, err error) {
 	return m.ID, text, nil
 }
 
+func (t *Tester) target() string { return filepath.Join(t.dir(), "copy") }
+
+// scope marks our containers.
+func (t *Tester) scope() string { return "drill:" + t.target() }
+
 func (t *Tester) restore(ctx context.Context, chain []*repo.Manifest, ids []age.Identity) (*restore.Report, error) {
-	target := filepath.Join(t.dir(), "copy")
+	target := t.target()
 	if err := pg.CheckTarget(target); err != nil {
 		return nil, err
 	}
-	run, err := t.image(ctx, chain[len(chain)-1], "drill:"+target)
+	run, err := t.image(ctx, chain[len(chain)-1], t.scope())
 	if err != nil {
 		return nil, err
 	}

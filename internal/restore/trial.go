@@ -31,13 +31,13 @@ func Try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	return rep, err
 }
 
-func try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Report, error) {
+func try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (_ *Report, err error) {
 	m := chain[len(chain)-1]
 	f, err := fetch(ctx, r, chain, o, log)
 	if err != nil {
 		return nil, err
 	}
-	defer f.close()
+	defer func() { err = errors.Join(err, f.close()) }()
 	if _, err := setAside(f.data); err != nil {
 		return nil, err
 	}
@@ -77,6 +77,16 @@ select format('copy (select * from only %s) to ''/dev/null''', oid::regclass) fr
 \gexec
 `
 
+// checkOtherIndexes is for a server that sorts text differently. Then only indexes
+// without text can be checked. Functions and conditions could compare text, too, so the
+// order of such an index is checked, but not whether rows are missing.
+const checkOtherIndexes = `select format('select bt_index_check(%L::regclass, %L)', i.indexrelid::regclass, i.indexprs is null and i.indpred is null)
+ from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
+ where a.amname = 'btree' and c.relkind = 'i' and c.relpersistence = 'p' and i.indisvalid and i.indisready
+ and not exists (select from unnest(i.indcollation::oid[]) o where o not in (0, 'pg_catalog."C"'::regcollation, 'pg_catalog."POSIX"'::regcollation))
+\gexec
+`
+
 // sameOrder finds out whether text is sorted as on the original server. If not, a good
 // index looks damaged. The query fails if this machine lacks a collation, which means no.
 const sameOrder = `select not exists (select from pg_database where datname = current_database()
@@ -86,20 +96,25 @@ const sameOrder = `select not exists (select from pg_database where datname = cu
 `
 
 func checkRelations(ctx context.Context, in pg.Instance, db string, rep *Report) error {
-	args := []string{"--install-missing"}
-	if out, _, err := in.SQL(ctx, db, sameOrder); err == nil && strings.TrimSpace(out) == "t" {
-		args = append(args, "--heapallindexed") // finds rows that are missing in an index
-	} else if ctx.Err() != nil {
+	out, _, err := in.SQL(ctx, db, sameOrder)
+	if ctx.Err() != nil {
 		return err
-	} else {
-		args = append(args, "--exclude-index=*")
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("the indexes of database %q were not checked, because this Docker image sorts text differently from the original server", db))
 	}
-	out, err := in.Program(ctx, "pg_amcheck", db, args...)
+	same := err == nil && strings.TrimSpace(out) == "t"
+	indexes := "--heapallindexed" // finds rows that are missing in an index
+	if !same {
+		indexes = "--exclude-index=*"
+	}
+	out, err = in.Program(ctx, "pg_amcheck", db, "--install-missing", indexes)
 	var e *exec.ExitError
 	if errors.As(err, &e) && e.ExitCode() == 2 { // it found something
 		return &repo.DamagedError{Err: errors.New(shorten(strings.TrimSpace(out), 1500))}
 	}
+	if err != nil || same {
+		return err
+	}
+	rep.Warnings = append(rep.Warnings, fmt.Sprintf("the text indexes of database %q were not checked, because this Docker image sorts text differently from the original server. Set docker_image to the image of that server, or to one with the same system version", db))
+	_, _, err = in.SQL(ctx, db, checkOtherIndexes)
 	return err
 }
 

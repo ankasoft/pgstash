@@ -169,6 +169,7 @@ func (d *Docker) DefaultOwner(ctx context.Context) (Owner, error) {
 type dockerInstance struct {
 	name      string
 	superuser string
+	database  string
 	exited    chan struct{}
 	cancel    context.CancelFunc
 }
@@ -192,8 +193,9 @@ func (d *Docker) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 		exec.CommandContext(wctx, "docker", "wait", i.name).Run()
 		close(i.exited)
 	}()
-	ping := func() error { _, _, err := i.SQL(ctx, AnyDatabase, "select 1"); return err }
-	if err := waitReady(ctx, i.exited, ping, i.log); err != nil {
+	ping := func(ctx context.Context, db string) error { _, _, err := i.SQL(ctx, db, "select 1"); return err }
+	var err error
+	if i.database, err = waitReady(ctx, i.exited, ping, i.log); err != nil {
 		i.Kill()
 		return nil, err
 	}
@@ -210,11 +212,13 @@ func (i *dockerInstance) log() string {
 	return t.String()
 }
 
+func (i *dockerInstance) Database() string { return i.database }
+
 func (i *dockerInstance) SQL(ctx context.Context, database, script string) (string, string, error) {
 	var out bytes.Buffer
 	var errs tail
 	args := append([]string{"exec", "-i", "-e", sessionOptions, i.name, "psql"}, psqlArgs...)
-	cmd := exec.CommandContext(ctx, "docker", append(args, "-h", "/tmp", "-p", "5432", "-U", i.superuser, "-d", database)...)
+	cmd := exec.CommandContext(ctx, "docker", append(args, "-h", "/tmp", "-p", "5432", "-U", i.superuser, "-d", ConnInfo(database))...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &out, &errs
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
@@ -224,7 +228,7 @@ func (i *dockerInstance) SQL(ctx context.Context, database, script string) (stri
 func (i *dockerInstance) Program(ctx context.Context, name, database string, args ...string) (string, error) {
 	var out bytes.Buffer
 	var errs tail
-	cmd := exec.CommandContext(ctx, "docker", append([]string{"exec", "-e", sessionOptions, "-e", "PGDATABASE=" + database, i.name, name, "-h", "/tmp", "-p", "5432", "-U", i.superuser}, args...)...)
+	cmd := exec.CommandContext(ctx, "docker", append(append([]string{"exec", "-e", sessionOptions, i.name, name, "-h", "/tmp", "-p", "5432", "-U", i.superuser}, args...), ConnInfo(database))...)
 	cmd.Stdout, cmd.Stderr = &out, &errs
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()

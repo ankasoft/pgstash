@@ -65,7 +65,7 @@ This is a small synthetic database in a container, measured with PostgreSQL's ow
 | **Built-in scheduling** | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ |
 | **Restore** | Pick from a list | Guided steps | Command | Command | Manual, with `pg_restore` | Pick from a list |
 | **Recovery to any second (PITR)** | Later | ✅ | ✅ | ✅ | ❌ | ❌ |
-| **Automatic restore tests** | Later | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **Automatic restore tests** | ✅ <br><sub>on another machine</sub> | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 <sub>Taken from each project's documentation in December 2026. ❌ means the feature is not offered, or we found no mention of it there. Something wrong or out of date? Please open an issue.</sub>
 
@@ -132,7 +132,7 @@ pgstash sends no telemetry.
 - [x] Terminal UI
 - [x] First alpha release
 - [ ] **First stable release**
-- [ ] Automatic restore tests
+- [x] Automatic restore tests
 - [ ] Continuous WAL archiving for point-in-time recovery
 - [ ] More places to store backups:
   - [ ] SFTP
@@ -195,6 +195,54 @@ Not included in physical backups:
 A full backup is the only one that puts real load on the server. It is taken at night only. While it uploads, small backups go on.
 
 Failures are reported by Telegram or webhook: once when a problem starts, once a day while it lasts, and when it is solved. A machine that is down can't report anything. Set `ping_url` to a service such as [Healthchecks](https://healthchecks.io), which notices when backups stop.
+
+### Test whether backups can be restored
+
+A backup that was never restored is only a hope. `pgstash drill` restores the newest one on a **second Linux machine with Docker**, reads every value, checks the B-tree indexes, and deletes the copy again. It doesn't put any load on the database server, and it isn't offered there: it needs a private key, about 2.6 times the size of the database on disk (more if a lot changes), and time.
+
+On the second machine, install pgstash and create a key only for this:
+
+```sh
+sudo pgstash keygen /etc/pgstash/test-key.txt    # prints the public key
+```
+
+Add the public key to `public_keys` on the database server. It opens only backups that were taken after that, so run `sudo pgstash backup production` there, or wait for the next weekly full backup. Then write this into `/etc/pgstash/config.toml` on the second machine:
+
+```toml
+[storage]
+endpoint = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
+bucket = "my-backups"
+access_key_id = "..."                                     # may only read
+secret_access_key_file = "/etc/pgstash/secret-access-key" # chmod 600
+
+[notify]                                                  # as on the database server
+
+[[drill]]
+server = "production"                                     # its name on the database server
+key_file = "/etc/pgstash/test-key.txt"
+# day = "monday"
+# at = "12:00"
+# work_dir = "/var/lib/pgstash-drill"
+# docker_image = "postgis/postgis:18-3.6"                 # if postgres:VERSION lacks an extension or language
+# cpus = 2
+# min_free_gb = 10
+# ping_url = "https://..."                                # requested after every test that passed
+```
+
+```sh
+sudo pgstash check          # can it start?
+sudo pgstash drill          # one test now
+sudo pgstash schedule on    # one every week
+sudo pgstash status
+```
+
+You get a message after each weekly test. `pgstash drill` ends with status 0 if the backup is good, 1 if it is bad, and 2 if the test could not be done, for example because the disk is too small. It also fails if the newest backup is damaged or more than a day old.
+
+**This machine can read all your backups. Protect it like the database server**, and use an encrypted disk: the restored data is on it during the test. Give it storage credentials that can only read, so that nobody can delete backups from there.
+
+No second machine? Rent one for an hour now and then, and run `pgstash drill production --key key.txt`. The configuration then needs only its `[storage]` section.
+
+A test can't tell whether the data is the *right* data, only that it is complete and readable.
 
 ### Protect backups from deletion
 
