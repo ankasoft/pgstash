@@ -105,12 +105,21 @@ func TestSettingsFromTheBackupAreNotUsed(t *testing.T) {
 	if err != nil || strings.Join(saved, " ") != "postgresql.auto.conf.from-backup standby.signal.from-backup" {
 		t.Fatalf("%v %v", saved, err)
 	}
-	if err := writeConfig(dir, "/it's/here", pg.Owner{UID: os.Geteuid()}); err != nil {
+	if err := writeConfig(dir, "/it's/here", pg.Owner{UID: os.Geteuid()}, 7); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, confFile))
-	if s := string(b); strings.Contains(s, "evil") || strings.Contains(s, "include") || !strings.Contains(s, "data_directory = '/it''s/here'") {
+	if s := string(b); strings.Contains(s, "evil") || strings.Contains(s, "include") || !strings.Contains(s, "data_directory = '/it''s/here'") || !strings.Contains(s, "\nmax_prepared_transactions = 7\n") {
 		t.Errorf("unexpected configuration:\n%s", b)
+	}
+}
+
+func TestParsePrepared(t *testing.T) {
+	if n, err := parsePrepared("max_wal_senders setting:              10\nmax_prepared_xacts setting:           25\n"); n != 25 || err != nil {
+		t.Error(n, err)
+	}
+	if _, err := parsePrepared("something else\n"); err == nil {
+		t.Error("accepted")
 	}
 }
 

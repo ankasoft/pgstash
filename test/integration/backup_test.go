@@ -434,3 +434,26 @@ func TestUntestedDataIsKept(t *testing.T) {
 		t.Error("the working directory is still there")
 	}
 }
+
+// A transaction that was prepared when the backup was made is there again after a
+// restore, with its locks.
+func TestPreparedTransaction(t *testing.T) {
+	for _, image := range []string{"postgres:17", "postgres:19"} {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t, image, 1)
+			s.sql("alter system set max_prepared_transactions = 5")
+			mustDocker(t, "restart", s.container)
+			eventually(t, "PostgreSQL", func() bool {
+				_, err := docker("exec", s.container, "psql", "-U", "postgres", "-c", "select 1")
+				return err == nil
+			})
+			s.sql("begin; alter table pgbench_tellers add column x int; prepare transaction 'waiting'")
+			s.backup()
+			out := s.pgstash("restore", s.name, "--config", s.config, "--key", s.keys[0], "--to", filepath.Join(s.dir, "restored"), "--docker-image", image, "--min-free-gb", "0.5")
+			if !strings.Contains(out, "table pgbench_tellers was not read") {
+				t.Error(out)
+			}
+		})
+	}
+}

@@ -2,6 +2,7 @@
 package restore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -143,7 +144,11 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	if err != nil {
 		return nil, err
 	}
-	if err := writeConfig(data, data, owner); err != nil {
+	prepared, err := maxPrepared(ctx, o.Runner, data, owner)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeConfig(data, data, owner, prepared); err != nil {
 		return nil, err
 	}
 	log.Info("starting the restored server without network and reading all tables")
@@ -155,7 +160,7 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 		if _, serr := os.Lstat(kept); serr == nil {
 			kept += "-" + repo.NewID(time.Now())
 		}
-		if kerr := errors.Join(writeConfig(data, kept, owner), os.Rename(data, kept)); kerr != nil {
+		if kerr := errors.Join(writeConfig(data, kept, owner, prepared), os.Rename(data, kept)); kerr != nil {
 			return nil, fmt.Errorf("the restored server failed the test: %w. Its files could not be kept: %w", err, kerr)
 		}
 		return nil, &UntestedError{Dir: kept, Commands: startCommands(o.Runner, kept, owner, m.Postgres.Superuser), Err: err}
@@ -164,7 +169,7 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 		return nil, err
 	}
 	// The generated files name the directory, which is about to change.
-	if err := writeConfig(data, target, owner); err != nil {
+	if err := writeConfig(data, target, owner, prepared); err != nil {
 		return nil, err
 	}
 	unix.Sync()
@@ -525,9 +530,30 @@ func setAside(dir string) ([]string, error) {
 	return saved, nil
 }
 
+// maxPrepared returns max_prepared_transactions of the original server. With less, a
+// server doesn't start if the backup contains prepared transactions.
+func maxPrepared(ctx context.Context, r pg.Runner, dir string, owner pg.Owner) (int, error) {
+	var out bytes.Buffer
+	err := r.Run(ctx, pg.Tool{Name: "pg_controldata", Args: []string{"-D", dir}, Env: []string{"LC_ALL=C"}, Mounts: []pg.Mount{{Path: dir, ReadOnly: true}}, Stdout: &out, As: &owner})
+	if err != nil {
+		return 0, err
+	}
+	return parsePrepared(out.String())
+}
+
+func parsePrepared(controldata string) (int, error) {
+	const name = "max_prepared_xacts setting:"
+	for line := range strings.Lines(controldata) {
+		if v, ok := strings.CutPrefix(line, name); ok {
+			return strconv.Atoi(strings.TrimSpace(v))
+		}
+	}
+	return 0, fmt.Errorf("pg_controldata doesn't show %q", name)
+}
+
 // writeConfig writes a minimal configuration. final is the directory's name at
-// the time the configuration will be used.
-func writeConfig(dir, final string, owner pg.Owner) error {
+// the time the configuration will be used. prepared comes from maxPrepared.
+func writeConfig(dir, final string, owner pg.Owner, prepared int) error {
 	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	conf := strings.Join([]string{
 		"# Written by pgstash. The configuration in this backup came from the original",
@@ -543,6 +569,7 @@ func writeConfig(dir, final string, owner pg.Owner) error {
 		"unix_socket_permissions = 0700",
 		"shared_buffers = 64MB",
 		"max_connections = 20",
+		fmt.Sprintf("max_prepared_transactions = %d", prepared), // as on the original server
 		"max_parallel_workers_per_gather = 0",
 		"huge_pages = off",
 		"shared_preload_libraries = ''",
@@ -578,10 +605,26 @@ func writeConfig(dir, final string, owner pg.Owner) error {
 
 // readTables reads every row of every table, so PostgreSQL checks each page.
 // Scanning an index instead would skip the pages we want to test.
+//
+// A prepared transaction keeps its locks in the restored server. Reading a table that
+// one has locked completely would wait forever.
 const readTables = `set default_transaction_read_only = on;
+do $$
+declare t text;
+begin
+ for t in select relation::regclass from pg_locks join pg_class on oid = relation
+  where locktype = 'relation' and mode = 'AccessExclusiveLock' and pid is null and relkind in ('r','m','t')
+  and database = (select oid from pg_database where datname = current_database()) order by 1
+ loop
+  raise warning 'table % was not read, because a prepared transaction has locked it. See pg_prepared_xacts', t;
+ end loop;
+end $$;
 set enable_indexscan = off; set enable_indexonlyscan = off; set enable_bitmapscan = off;
 select format('select count(*) from %s', oid::regclass) from pg_class
- where relkind in ('r','m','t') and relpersistence = 'p' and relispopulated order by oid
+ where relkind in ('r','m','t') and relpersistence = 'p' and relispopulated
+ and not exists (select from pg_locks where relation = pg_class.oid and mode = 'AccessExclusiveLock' and pid is null
+  and database = (select oid from pg_database where datname = current_database()))
+ order by oid
 \gexec
 `
 
