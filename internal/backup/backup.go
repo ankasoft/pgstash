@@ -386,7 +386,7 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	if err := baseBackup(ctx, j.t, u.work, parentManifest); err != nil {
 		return nil, err
 	}
-	m.EndedAt = time.Now().UTC().Truncate(time.Second)
+	m.EndedAt = time.Now().UTC().Truncate(time.Millisecond)
 	base, wal := spoolNames(s.Compression)
 	bm, err := checkSpool(u.work, base, wal)
 	if err != nil {
@@ -410,6 +410,7 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	x.end()
 	read = true
 	uploading, published := x.since(j.published)
+	settleEnd(m, append(slices.Clone(uploading), published...))
 	x.note(notes(info, bm, conf))
 	before, markErr := writeMarker(ctx, j.t, info, m, uploading, published)
 	if parent != nil && !before[markOf(parent.ID)] {
@@ -423,6 +424,25 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	x.active = append(x.active, m)
 	x.mu.Unlock()
 	return u, nil
+}
+
+// settleEnd makes sure that a backup with newer data than another also has the later end.
+// Both can end at almost the same time, and pg_basebackup may need a while to receive the
+// last WAL. Only backups that overlap matter, so the server was not rolled back between.
+func settleEnd(m *repo.Manifest, others []*repo.Manifest) {
+	end, err := repo.ParseLSN(m.Postgres.EndLSN)
+	for _, o := range others {
+		other, err2 := repo.ParseLSN(o.Postgres.EndLSN)
+		if err != nil || err2 != nil || o.EndedAt.Before(m.StartedAt) {
+			continue
+		}
+		if end < other && !m.EndedAt.Before(o.EndedAt) {
+			m.EndedAt = o.EndedAt.Add(-time.Millisecond)
+		}
+		if end > other && !m.EndedAt.After(o.EndedAt) {
+			m.EndedAt = o.EndedAt.Add(time.Millisecond)
+		}
+	}
 }
 
 // note saves what people should know about the newest backup, and logs what is new.

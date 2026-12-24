@@ -163,6 +163,18 @@ func TestBackupDuringFullRead(t *testing.T) {
 			if err := r.u.Publish(ctx); err != nil {
 				t.Fatal(err)
 			}
+			repository, err := c.Repo()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ms, _, err := repository.List(ctx, s.name)
+			var order []string
+			for _, m := range ms {
+				order = append(order, m.ID)
+			}
+			if want := []string{first.ID, hourly.ID, frequent.ID, full.ID, between.ID}; err != nil || !slices.Equal(order, want) {
+				t.Errorf("listed %v, want %v; %v", order, want, err)
+			}
 			last, wantLast := take("frequent", full)
 			s.expectClean()
 

@@ -353,9 +353,12 @@ func (w *work) loop(ctx context.Context) {
 		if w.full != nil {
 			h.Read[repo.ClassFull] = w.now() // one at a time, even if it takes days
 			if !h.WaitsForFull() {
-				// Small ones go on, but a daily one would be of no use beside it.
+				// Small ones go on, but a daily one beside it is of no use unless
+				// the full one needs more than a day.
 				h.Published[repo.ClassFull] = w.since
 			}
+		} else if h.Read[repo.ClassFull].Before(w.since) {
+			h.Read[repo.ClassFull] = w.since // it failed before it read anything
 		}
 		// scheduled returns what is due. In a run for requests that is nothing,
 		// except while the timer can't do its work because of us.
@@ -620,6 +623,9 @@ func Status(c *config.Config, s *config.Server, now time.Time) Report {
 	for class, b := range st.Published {
 		if class != repo.ClassDump && b.StartedAt.After(last) {
 			last = b.StartedAt
+		}
+		if class != repo.ClassDump && b.EndedAt.After(last) {
+			last = b.EndedAt // a full one may take hours
 		}
 	}
 	every := s.Schedule().Every

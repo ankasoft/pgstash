@@ -414,10 +414,10 @@ func TestOrder(t *testing.T) {
 	if want := []string{during.ID, long.ID, after.ID}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
-	// Nobody knows when an unreadable one ended.
-	unknown := Ref{Class: ClassFrequent, ID: NewID(now.Add(-90 * time.Minute))}
+	// Nobody knows when an unreadable one ended. It may be the newest.
+	unknown := Ref{Class: ClassFull, ID: NewID(now.Add(-5 * time.Hour))}
 	s.Stored[unknown] = now
-	if s.Compare(long.Ref(), unknown) >= 0 || s.Compare(unknown, after.Ref()) >= 0 {
-		t.Error("an unreadable backup is in the wrong place")
+	if s.Compare(unknown, after.Ref()) <= 0 {
+		t.Error("an unreadable backup may be newer")
 	}
 }

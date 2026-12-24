@@ -77,6 +77,7 @@ func newFixture(t *testing.T) *fixture {
 
 func (f *fixture) publish(old time.Duration, parent *repo.Manifest) *repo.Manifest {
 	at := f.clock.Add(-old)
+	f.mem.Now = func() time.Time { return at }
 	m := &repo.Manifest{ID: repo.NewID(at), Server: "prod", Class: repo.ClassFull, StartedAt: at, EndedAt: at, Encryption: repo.Encryption{Scheme: "age"},
 		Postgres: repo.Postgres{VersionNum: 180001, SystemIdentifier: "1", Timeline: 1, StartLSN: "0/2000028", EndLSN: "0/2000120"}}
 	if parent != nil {

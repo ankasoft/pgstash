@@ -216,6 +216,42 @@ func TestSmallBackupsGoOnDuringAFullOne(t *testing.T) {
 		"25 04:00 hourly4", "25 04:00 ping", "25 04:15 daily", "25 04:15 ping")
 }
 
+// Storage or the server can't be reached, so the full backup fails before it reads
+// anything. It is tried again at the next tick, not at once.
+func TestFullFailsAtTheStart(t *testing.T) {
+	w := newWorld(t, "")
+	st := state.Load(t.TempDir())
+	st.Add(&repo.Manifest{Class: repo.ClassFull, StartedAt: w.now.Add(-7 * 24 * time.Hour)})
+	x := &reader{st: st, now: func() time.Time { return w.now }, read: make(chan struct{}), fail: errors.New("broken")}
+	close(x.read)
+	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
+		return <-done, true
+	}
+	for range 2 {
+		x.fulls, x.took = 0, nil
+		wk := &work{Runner: w.r, server: &w.r.cfg.Servers[0], x: x, state: st}
+		wk.loop(t.Context())
+		if x.fulls != 1 || !slices.Equal(x.took, []string{"daily"}) || len(wk.errs) != 1 {
+			t.Errorf("%d full backups, then %q, %v", x.fulls, x.took, wk.errs)
+		}
+		w.now = w.now.Add(15 * time.Minute)
+		st.Change(func() { delete(st.Published, repo.ClassDaily) })
+	}
+}
+
+func TestStatusAfterALongFullBackup(t *testing.T) {
+	w := newWorld(t, "")
+	s := &w.r.cfg.Servers[0]
+	st := state.Load(backup.Dir(w.r.cfg, s))
+	st.Add(&repo.Manifest{Class: repo.ClassFull, StartedAt: w.now.Add(-4 * time.Hour), EndedAt: w.now.Add(-time.Minute)})
+	if r := Status(w.r.cfg, s, w.now); !r.Healthy {
+		t.Errorf("%q", r.Problems)
+	}
+	if r := Status(w.r.cfg, s, w.now.Add(2*time.Hour)); r.Healthy {
+		t.Error("no complaint about an old backup")
+	}
+}
+
 // The full backup is still being read, so nothing else may be read completely, but small
 // backups go on.
 func TestSmallBackupsDuringTheRead(t *testing.T) {
@@ -278,6 +314,8 @@ type reader struct {
 	read chan struct{}
 	took []string // except full ones
 	fail error    // of a full one
+
+	fulls int
 }
 
 func (r *reader) Prune(context.Context) error { return nil }
@@ -288,6 +326,7 @@ func (r *reader) Dump(context.Context) error {
 func (r *reader) Read(_ context.Context, class string) (func(context.Context) error, error) {
 	var at time.Time
 	if class == repo.ClassFull {
+		r.fulls++
 		<-r.read
 		at = r.now()
 		if r.fail != nil {

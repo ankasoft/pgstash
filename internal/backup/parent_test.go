@@ -152,3 +152,30 @@ func TestReplacedKeys(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+// A full backup can end after a small one that contains newer data.
+func TestOverlappingEnds(t *testing.T) {
+	h := newHistory(t)
+	at := func(lsn string, began, ended time.Duration) *repo.Manifest {
+		m := &repo.Manifest{StartedAt: h.now.Add(began), EndedAt: h.now.Add(ended)}
+		m.Postgres.EndLSN = lsn
+		return m
+	}
+	small := at("0/5000000", time.Hour, 61*time.Minute)
+	for name, c := range map[string]struct {
+		m    *repo.Manifest
+		want int
+	}{
+		"older data, ended later":        {at("0/4000000", 0, 62*time.Minute), -1},
+		"older data, at once":            {at("0/4000000", 0, 61*time.Minute), -1},
+		"newer data, at once":            {at("0/6000000", 0, 61*time.Minute), 1},
+		"newer data, ended before":       {at("0/6000000", 0, 60*time.Minute), 1},
+		"newer data, ended later":        {at("0/6000000", 0, 62*time.Minute), 1},
+		"began later, after a roll back": {at("0/4000000", 2*time.Hour, 3*time.Hour), 1},
+	} {
+		settleEnd(c.m, []*repo.Manifest{small})
+		if got := c.m.EndedAt.Compare(small.EndedAt); got != c.want {
+			t.Errorf("%s: got %d, want %d", name, got, c.want)
+		}
+	}
+}

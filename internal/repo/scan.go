@@ -196,15 +196,11 @@ func (s *Scan) Compare(a, b Ref) int {
 	return cmp.Or(s.asOf(a).Compare(s.asOf(b)), strings.Compare(a.ID, b.ID))
 }
 
-// asOf returns when a backup ended, or began if that isn't known. If the clock was ahead
-// then, it is when storage received the backup. Otherwise it would stay the newest one
-// for long.
+// asOf returns when a backup ended. If that isn't known, or if the clock was ahead then,
+// it is when storage received the backup, which is never too early.
 func (s *Scan) asOf(ref Ref) time.Time {
 	t, stored := s.ended[ref], s.Stored[ref]
-	if t.IsZero() {
-		t = IDTime(ref.ID)
-	}
-	if t.After(stored.Add(time.Minute)) {
+	if t.IsZero() || t.After(stored.Add(time.Minute)) {
 		return stored
 	}
 	return t
