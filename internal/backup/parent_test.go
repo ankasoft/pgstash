@@ -162,6 +162,8 @@ func TestOverlappingEnds(t *testing.T) {
 		return m
 	}
 	small := at("0/5000000", time.Hour, 61*time.Minute)
+	small.ID = repo.NewID(small.StartedAt)
+	marks := map[string]bool{markOf(small.ID): true}
 	for name, c := range map[string]struct {
 		m    *repo.Manifest
 		want int
@@ -174,9 +176,14 @@ func TestOverlappingEnds(t *testing.T) {
 		"newer data, ended later":        {at("0/6000000", 0, 62*time.Minute), 1},
 		"began later, after a roll back": {at("0/4000000", 2*time.Hour, 3*time.Hour), 1},
 	} {
-		settleEnd(c.m, []*repo.Manifest{small})
+		settleEnd(c.m, []*repo.Manifest{small}, marks)
 		if got := c.m.EndedAt.Compare(small.EndedAt); got != c.want {
 			t.Errorf("%s: got %d, want %d", name, got, c.want)
 		}
+	}
+	// The server was rolled back and doesn't know the other one any more.
+	m := at("0/4000000", 0, 62*time.Minute)
+	if settleEnd(m, []*repo.Manifest{small}, nil); !m.EndedAt.After(small.EndedAt) {
+		t.Error("a lost backup counts as newer")
 	}
 }
