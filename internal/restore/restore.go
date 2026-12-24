@@ -512,11 +512,16 @@ func blame(err error) error {
 
 // blameTool does the same for a program of PostgreSQL that found fault with the files.
 func blameTool(err error) error {
-	var e *exec.ExitError // docker itself uses other codes than 1
-	if errors.As(err, &e) && e.ExitCode() == 1 && !strings.Contains(err.Error(), "No space left") {
+	var e *exec.ExitError
+	switch {
+	case !errors.As(err, &e):
+		return err
+	case strings.Contains(err.Error(), "No space left"):
+		return &ServerError{"the disk is full", err}
+	case e.ExitCode() == 1: // docker itself uses other codes
 		return &ServerError{"some files of the backup are damaged", &repo.DamagedError{Err: err}}
 	}
-	return err
+	return &ServerError{"a program that checks or combines the files could not do its work. Is Docker running?", err}
 }
 
 func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Identity, dir string, owner pg.Owner, wal bool) error {

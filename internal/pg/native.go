@@ -144,7 +144,7 @@ func (n *Native) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 		close(i.exited)
 	}()
 	ping := func(ctx context.Context, db string) error { _, _, err := i.SQL(ctx, db, "select 1"); return err }
-	if i.database, err = waitReady(ctx, i.exited, ping, i.log.String); err != nil {
+	if i.database, err = waitReady(ctx, i.exited, ping, func() *StartError { return &StartError{i.log.String(), i.cmd.ProcessState.ExitCode()} }); err != nil {
 		i.Kill()
 		return nil, err
 	}

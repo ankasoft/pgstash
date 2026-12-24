@@ -329,11 +329,29 @@ func TestGoodNewsIsSentLater(t *testing.T) {
 	if _, err := f.Run(t.Context(), true); err != nil || len(f.mail.sent) > 0 {
 		t.Fatal(err)
 	}
+	if _, err := f.Run(t.Context(), false); err != nil { // doesn't replace the message
+		t.Fatal(err)
+	}
 	f.mail.down, f.ping = false, ping
 	for range 2 {
 		if text, err := f.Run(t.Context(), true); text != "" || err != nil || len(f.mail.sent) != 1 || f.pings != 1 || !strings.HasPrefix(f.last(), "ok: ") {
 			t.Fatal(text, err, f.pings, f.last())
 		}
+	}
+}
+
+// Damage that was found in the restored data doesn't depend on the storage any more.
+func TestDamageSurvivesAnOutage(t *testing.T) {
+	f := newFixture(t)
+	m := f.publish(time.Hour, nil)
+	try := f.try
+	f.fail = &restore.ServerError{Public: "damaged data", Err: &repo.DamagedError{Err: errors.New("an index")}}
+	f.try = func(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o restore.Options, log *slog.Logger) (*restore.Report, error) {
+		f.mem.Delete(ctx, "full/prod/"+m.ID+"/manifest.json")
+		return try(ctx, r, chain, o, log)
+	}
+	if _, err := f.Run(t.Context(), true); !damaged(err) {
+		t.Fatal(err)
 	}
 }
 

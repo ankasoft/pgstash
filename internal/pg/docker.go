@@ -171,6 +171,7 @@ type dockerInstance struct {
 	superuser string
 	database  string
 	exited    chan struct{}
+	code      int // the exit status, once exited is closed
 	cancel    context.CancelFunc
 }
 
@@ -190,12 +191,15 @@ func (d *Docker) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 	var wctx context.Context
 	wctx, i.cancel = context.WithCancel(context.Background())
 	go func() {
-		exec.CommandContext(wctx, "docker", "wait", i.name).Run()
+		out, err := exec.CommandContext(wctx, "docker", "wait", i.name).Output()
+		if _, serr := fmt.Sscan(string(out), &i.code); err != nil || serr != nil {
+			i.code = -1 // Docker itself may have stopped
+		}
 		close(i.exited)
 	}()
 	ping := func(ctx context.Context, db string) error { _, _, err := i.SQL(ctx, db, "select 1"); return err }
 	var err error
-	if i.database, err = waitReady(ctx, i.exited, ping, i.log); err != nil {
+	if i.database, err = waitReady(ctx, i.exited, ping, func() *StartError { return &StartError{i.log(), i.code} }); err != nil {
 		i.Kill()
 		return nil, err
 	}

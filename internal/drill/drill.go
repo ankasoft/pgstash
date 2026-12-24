@@ -191,8 +191,10 @@ func (t *Tester) Run(ctx context.Context, onlyIfDue bool) (text string, err erro
 		if d.Good {
 			d.LastGood = d.Finished
 		}
-		d.Ping, d.Message = d.Good && t.drill.PingURL != "", ""
-		if d.Good && onlyIfDue && len(t.notify.Channels()) > 0 {
+		d.Ping = d.Good && t.drill.PingURL != ""
+		if !d.Good {
+			d.Message = ""
+		} else if onlyIfDue && len(t.notify.Channels()) > 0 {
 			d.Message = name + ": the restore test passed.\n" + res.public
 		}
 	}); serr != nil {
@@ -263,7 +265,7 @@ func Choose(s *repo.Scan, now time.Time) (chain []*repo.Manifest, problem error)
 		if !ok || class == repo.ClassDump {
 			continue
 		}
-		if len(ms) > 0 && !s.Started(repo.Ref{Class: class, ID: id}).After(s.Started(ms[len(ms)-1].Ref())) {
+		if len(ms) > 0 && s.Compare(repo.Ref{Class: class, ID: id}, ms[len(ms)-1].Ref()) <= 0 {
 			continue
 		}
 		var u *repo.UnreadError
@@ -339,7 +341,7 @@ func (t *Tester) test(ctx context.Context) (res result, err error) {
 		res.public = fmt.Sprintf("backup %s: %s", m.ID, public)
 		err = fmt.Errorf("backup %s: %w", m.ID, err)
 		var bad *repo.DamagedError
-		if errors.As(err, &bad) {
+		if errors.As(err, &bad) && said == nil { // the download
 			if gone := t.gone(ctx, chain); gone != nil {
 				res, err = result{public: gone.Error()}, gone
 			}

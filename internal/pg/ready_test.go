@@ -10,7 +10,7 @@ import (
 
 func TestWaitReady(t *testing.T) {
 	refusedFor = 400 * time.Millisecond
-	log := func() string { return "PANIC" }
+	log := func() *StartError { return &StartError{"PANIC", 1} }
 	running := make(chan struct{})
 	n := 0
 	db, err := waitReady(t.Context(), running, func(_ context.Context, db string) error {

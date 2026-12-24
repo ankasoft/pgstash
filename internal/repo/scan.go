@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -182,19 +183,19 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		}
 		s.Usable = append(s.Usable, m)
 	}
-	slices.SortFunc(s.Usable, func(a, b *Manifest) int {
-		if c := s.Started(a.Ref()).Compare(s.Started(b.Ref())); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+	slices.SortFunc(s.Usable, func(a, b *Manifest) int { return s.Compare(a.Ref(), b.Ref()) })
 	r.cleanCache(server, known)
 	return s, nil
 }
 
-// Started returns when a backup began. If the clock was ahead then, it is when
+// Compare puts backups in the order in which they began.
+func (s *Scan) Compare(a, b Ref) int {
+	return cmp.Or(s.started(a).Compare(s.started(b)), strings.Compare(a.ID, b.ID))
+}
+
+// started returns when a backup began. If the clock was ahead then, it is when
 // storage received the backup. Otherwise it would stay the newest one for long.
-func (s *Scan) Started(ref Ref) time.Time {
+func (s *Scan) started(ref Ref) time.Time {
 	t, stored := IDTime(ref.ID), s.Stored[ref]
 	if t.After(stored.Add(time.Minute)) {
 		return stored

@@ -46,7 +46,7 @@ func try(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	}
 	prepared, err := maxPrepared(ctx, o.Runner, f.data, f.owner)
 	if err != nil {
-		return nil, err
+		return nil, &ServerError{"pg_controldata could not read the restored files", err}
 	}
 	if err := writeConfig(f.data, f.data, f.owner, prepared); err != nil {
 		return nil, err
@@ -137,6 +137,12 @@ func checkRelations(ctx context.Context, in pg.Instance, db string, rep *Report)
 	var e *exec.ExitError
 	if errors.As(err, &e) && e.ExitCode() == 2 { // it found something
 		err = sortOut(out, db, rep)
+	} else if err != nil {
+		// It may have found damage before something else ended it.
+		var bad *repo.DamagedError
+		if found := sortOut(out, db, &Report{}); errors.As(found, &bad) {
+			err = errors.Join(found, errors.New(err.Error()))
+		}
 	}
 	if err != nil || same {
 		return err
@@ -240,15 +246,17 @@ func blameServer(err error, m *repo.Manifest) *ServerError {
 	var e *exec.ExitError
 	var bad *repo.DamagedError
 	switch {
-	case strings.Contains(text, "No space left"):
-		return &ServerError{"the disk is full", errors.New(text)}
-	case errors.As(err, &start):
-		return &ServerError{"the restored server did not start", &repo.DamagedError{Err: err}}
 	case errors.As(err, &bad):
 		return &ServerError{"the restored server has damaged data", err}
+	case strings.Contains(text, "No space left"):
+		return &ServerError{"the disk is full", err}
+	case errors.As(err, &start) && (!start.ByItself() || strings.Contains(text, "shared memory") || strings.Contains(text, "out of memory") || strings.Contains(text, "Cannot allocate memory")):
+		return &ServerError{"the restored server was stopped or had too little memory", err}
+	case errors.As(err, &start):
+		return &ServerError{"the restored server did not start", &repo.DamagedError{Err: err}}
 	case errors.As(err, &e) && e.ExitCode() == 3: // psql: an error in the script
-		// Class 22 is about values that make no sense.
-		if code := sqlState(text); code != "" && !corrupt(code) && !strings.HasPrefix(code, "22") {
+		// Class 22 is about values that make no sense, but 22P05 about another encoding.
+		if code := sqlState(text); code != "" && !corrupt(code) && (code[:2] != "22" || code == "22P05") {
 			break
 		}
 		return &ServerError{"some of the restored data could not be read", &repo.DamagedError{Err: err}}

@@ -275,13 +275,18 @@ func TestWhoIsToBlame(t *testing.T) {
 		want bool
 	}{
 		"damaged page":      {fmt.Errorf("psql failed: %w\nERROR:  invalid page in block 3", exit("3")), true},
-		"does not start":    {&pg.StartError{Log: "PANIC: could not locate a valid checkpoint record"}, true},
+		"does not start":    {&pg.StartError{Log: "PANIC: could not locate a valid checkpoint record", Code: 1}, true},
+		"Docker is gone":    {&pg.StartError{Log: "LOG: redo starts", Code: -1}, false},
+		"start was killed":  {&pg.StartError{Log: "LOG: redo starts", Code: 137}, false},
+		"was stopped":       {&pg.StartError{Log: "LOG: received fast shutdown request", Code: 1}, false},
+		"other encoding":    {fmt.Errorf("psql failed: %w\nERROR:  22P05: character has no equivalent", exit("3")), false},
+		"damage, then full": {errors.Join(&repo.DamagedError{Err: errors.New("btree index")}, errors.New("No space left on device")), true},
 		"amcheck":           {&repo.DamagedError{Err: errors.New("btree index")}, true},
 		"out of memory":     {fmt.Errorf("psql failed: %w\nERROR:  53200: out of memory", exit("3")), false},
 		"damage with code":  {fmt.Errorf("psql failed: %w\npsql:x:3: ERROR:  XX001: invalid page in block 3", exit("3")), true},
 		"impossible value":  {fmt.Errorf("psql failed: %w\nERROR:  22008: timestamp out of range", exit("3")), true},
 		"missing extension": {fmt.Errorf("psql failed: %w\nERROR:  could not access file \"$libdir/postgis-3\"", exit("3")), false},
-		"missing locale":    {&pg.StartError{Log: `FATAL: database locale is incompatible with operating system`}, false},
+		"missing locale":    {&pg.StartError{Log: `FATAL: database locale is incompatible with operating system`, Code: 1}, false},
 		"container killed":  {fmt.Errorf("psql failed: %w", exit("137")), false},
 		"disk full":         {fmt.Errorf("psql failed: %w\nNo space left on device", exit("3")), false},
 	} {

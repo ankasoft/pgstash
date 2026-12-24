@@ -134,10 +134,19 @@ var maintenance = []string{"postgres", "template1"}
 // someone connects.
 const sessionOptions = "PGOPTIONS=-c event_triggers=off -c session_preload_libraries= -c local_preload_libraries=" +
 	" -c statement_timeout=0 -c transaction_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0" +
-	" -c default_transaction_read_only=off -c lc_messages=C"
+	" -c default_transaction_read_only=off -c lc_messages=C" +
+	" -c client_encoding=SQL_ASCII" // which means unchanged: some values may not exist in another encoding
 
 // StartError means that a restored server ended before it accepted connections.
-type StartError struct{ Log string }
+type StartError struct {
+	Log  string
+	Code int // the exit status, or -1 if it is unknown
+}
+
+// ByItself reports whether the server gave up, and nobody stopped or killed it.
+func (e *StartError) ByItself() bool {
+	return e.Code > 0 && e.Code < 125 && !strings.Contains(e.Log, "shutdown request")
+}
 
 func (e *StartError) Error() string { return "the restored server did not start:\n" + e.Log }
 
@@ -168,7 +177,7 @@ var refusedFor = time.Minute
 
 // waitReady polls until the server accepts connections or exits, and returns the
 // database that did.
-func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx context.Context, database string) error, log func() string) (string, error) {
+func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx context.Context, database string) error, ended func() *StartError) (string, error) {
 	var refused time.Time
 	for {
 		var errs []error
@@ -200,7 +209,7 @@ func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx contex
 		case <-ctx.Done():
 			return "", context.Cause(ctx)
 		case <-exited:
-			return "", &StartError{log()}
+			return "", ended()
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

@@ -83,6 +83,7 @@ func TestDrill(t *testing.T) {
 			} else {
 				s.sql("create database new_line")
 			}
+			s.sql("create table \"tablo ğ\"(t text); insert into \"tablo ğ\" values ('ğ €'); alter database postgres set client_encoding = 'LATIN1'")
 			// An index with a function that doesn't work any more is no damage.
 			s.sql("create table lookup(i int); create function broken(int) returns int immutable language plpgsql as $$ begin perform 1 from public.lookup; return $1; end $$; create index on pgbench_branches(broken(bid)); drop table lookup")
 			// amcheck is there already, but not where programs look for it, and it is old.
