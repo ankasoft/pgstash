@@ -129,11 +129,14 @@ name = "prod"
 	w.r.ping = func(context.Context, string) error { return w.do("ping") }
 	var last <-chan error
 	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
-		if done != last { // the fake upload has ended already, only its time has not come
-			if _, ok := <-done; !ok {
+		if done != last { // the fake backup has ended already, only its time has not come
+			err, ok := <-done
+			if !ok {
 				return nil, true // nothing is left to do
 			}
-			last = done
+			if last = done; err != nil {
+				return err, true
+			}
 		}
 		if w.waited++; w.cancel != nil && w.waited == w.stopAt {
 			w.cancel()
@@ -180,13 +183,13 @@ func (w *world) expect(what string, want ...string) {
 	w.log = nil
 }
 
-func TestSmallBackupsGoOnDuringAFullUpload(t *testing.T) {
+func TestSmallBackupsGoOnDuringAFullOne(t *testing.T) {
 	w := newWorld(t, "ping_url = \"https://example.com/x\"\n")
 	if err := w.run(); err != nil {
 		t.Fatal(err)
 	}
 	// Nothing can build on a full backup that is not there yet.
-	w.expect("first", "11 03:00 learn", "11 03:00 full", "11 03:00 prune", "11 03:00 full published", "11 03:00 ping")
+	w.expect("first", "11 03:00 learn", "11 03:00 full", "11 03:00 full published", "11 03:00 ping", "11 03:00 prune")
 	w.now = w.now.Add(15 * time.Minute)
 	w.run()
 	w.expect("nothing due")
@@ -195,8 +198,106 @@ func TestSmallBackupsGoOnDuringAFullUpload(t *testing.T) {
 	if err := w.run(); err != nil {
 		t.Fatal(err)
 	}
-	w.expect("a week later", "18 03:00 full", "18 03:00 prune", "18 03:15 daily", "18 03:15 ping", "18 03:30 frequent", "18 03:30 ping",
+	// A daily one would be of no use beside the full one.
+	w.expect("a week later", "18 03:00 full", "18 03:30 frequent", "18 03:30 ping", "18 03:30 prune",
 		"18 04:00 hourly4", "18 04:00 ping", "18 04:15 full published", "18 04:15 ping")
+
+	w.now = time.Date(2026, 1, 25, 3, 0, 0, 0, time.Local)
+	w.fail = func(what string) error {
+		if what == "upload" {
+			return errors.New("broken")
+		}
+		return nil
+	}
+	if err := w.run(); err == nil {
+		t.Error("no error")
+	}
+	w.expect("without a new full one, the daily one is needed", "25 03:00 full", "25 03:30 frequent", "25 03:30 ping", "25 03:30 prune",
+		"25 04:00 hourly4", "25 04:00 ping", "25 04:15 daily", "25 04:15 ping")
+}
+
+// The full backup is still being read, so nothing else may be read completely, but small
+// backups go on.
+func TestSmallBackupsDuringTheRead(t *testing.T) {
+	w := newWorld(t, "dump = \"daily\"\ndump_at = \"03:15\"\n")
+	st := state.Load(t.TempDir())
+	st.Add(&repo.Manifest{Class: repo.ClassFull, StartedAt: w.now.Add(-7 * 24 * time.Hour)})
+	x := &reader{st: st, now: func() time.Time { return w.now }, read: make(chan struct{})}
+	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
+		if w.now.Hour() == 5 {
+			if ok, _ := w.r.heavy.TryLock(); ok {
+				t.Error("the lock was released during the read")
+			}
+			close(x.read)
+			return <-done, true
+		}
+		w.now = until
+		return nil, false
+	}
+	for _, manual := range []bool{false, true} {
+		w.now, x.took, x.read = time.Date(2026, 1, 11, 3, 0, 0, 0, time.Local), nil, make(chan struct{})
+		want := []string{"frequent", "hourly4", "frequent", "frequent"}
+		var err error
+		if manual {
+			w.r.heavy.TryLock()
+			err = beside(t.Context(), w.r, x, st, &w.r.cfg.Servers[0], true)
+		} else {
+			wk := &work{Runner: w.r, server: &w.r.cfg.Servers[0], x: x, state: st}
+			wk.loop(t.Context())
+			err = errors.Join(wk.errs...)
+			want = append(want, "dump")
+		}
+		if err != nil || !slices.Equal(x.took, want) {
+			t.Errorf("manual %v: took %q, %v", manual, x.took, err)
+		}
+		if ok, _ := w.r.heavy.TryLock(); !ok {
+			t.Error("the lock was not released")
+		}
+		w.r.heavy.Unlock()
+		st.Change(func() { delete(st.Published, repo.ClassHourly4); delete(st.Published, repo.ClassFrequent) })
+	}
+	// Someone waits for the result, so it is not reported to others.
+	x.fail = errors.New("broken")
+	for _, scheduled := range []bool{false, true} {
+		w.now, w.said, x.took, x.read = time.Date(2026, 1, 11, 5, 0, 0, 0, time.Local), nil, nil, make(chan struct{})
+		if !scheduled {
+			close(x.read)
+		}
+		w.r.heavy.TryLock()
+		if err := beside(t.Context(), w.r, x, st, &w.r.cfg.Servers[0], scheduled); !errors.Is(err, x.fail) || len(w.said) > 0 || len(x.took) > 0 {
+			t.Errorf("got %v, said %q, took %q", err, w.said, x.took)
+		}
+	}
+}
+
+// reader reads a full backup until its channel is closed.
+type reader struct {
+	quick
+	st   *state.State
+	now  func() time.Time
+	read chan struct{}
+	took []string // except full ones
+	fail error    // of a full one
+}
+
+func (r *reader) Prune(context.Context) error { return nil }
+func (r *reader) Dump(context.Context) error {
+	r.took = append(r.took, repo.ClassDump)
+	return r.st.Add(&repo.Manifest{Class: repo.ClassDump, StartedAt: r.now()})
+}
+func (r *reader) Read(_ context.Context, class string) (func(context.Context) error, error) {
+	var at time.Time
+	if class == repo.ClassFull {
+		<-r.read
+		at = r.now()
+		if r.fail != nil {
+			return nil, r.fail
+		}
+	} else {
+		at = r.now()
+		r.took = append(r.took, class)
+	}
+	return func(context.Context) error { return r.st.Add(&repo.Manifest{Class: class, StartedAt: at}) }, nil
 }
 
 func TestFailures(t *testing.T) {
@@ -287,7 +388,7 @@ func TestInterrupted(t *testing.T) {
 	w.expect("after two interruptions")
 	w.now = w.now.Add(24 * time.Hour)
 	w.run()
-	w.expect("next night", "12 03:30 full", "12 03:30 prune", "12 03:30 full published")
+	w.expect("next night", "12 03:30 full", "12 03:30 full published", "12 03:30 prune")
 }
 
 func TestOneFullUploadAtATime(t *testing.T) {
@@ -306,7 +407,7 @@ func TestOneFullUploadAtATime(t *testing.T) {
 			daily++
 		}
 	}
-	if full != 1 || daily != 3 {
+	if full != 1 || daily != 2 { // none in the first night
 		t.Errorf("%d full and %d daily backups: %q", full, daily, w.log)
 	}
 }
@@ -713,15 +814,17 @@ func TestWithdrawnSmallOneBeforeFull(t *testing.T) {
 // A dump request gets too old while a physical backup is read.
 func TestDumpRequestExpires(t *testing.T) {
 	w := newWorld(t, "")
+	w.run()
+	w.now = w.now.Add(24 * time.Hour)
 	w.ask(repo.ClassDump)
 	w.fail = func(what string) error {
-		if what == repo.ClassFull {
+		if what == repo.ClassDaily {
 			w.now = w.now.Add(13 * time.Hour)
 		}
 		return nil
 	}
 	w.run()
-	if slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " dump") }) {
+	if !slices.Contains(w.log, "12 03:00 daily") || slices.ContainsFunc(w.log, func(l string) bool { return strings.HasSuffix(l, " dump") }) {
 		t.Errorf("a surprise in the middle of the day: %q", w.log)
 	}
 }

@@ -35,10 +35,17 @@ const listDatabases = `select coalesce(json_agg(datname order by datname), '[]')
 
 // dump streams pg_dump of every database to storage, without using local disk.
 func (x *Session) dump(ctx context.Context) (*repo.Manifest, error) {
+	x.book.Lock()
 	j, err := x.begin(ctx, repo.ClassDump)
+	x.book.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		x.book.Lock()
+		defer x.book.Unlock()
+		x.end()
+	}()
 	if err := j.info.SupportedVersion(); err != nil {
 		return nil, err
 	}

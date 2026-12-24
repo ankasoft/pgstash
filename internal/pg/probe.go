@@ -63,6 +63,7 @@ type Info struct {
 	SummariesFrom string   `json:"summaries_from"`
 	Slots         []string `json:"slots"` // physical replication slots
 	FreeSlots     int      `json:"free_slots"`
+	FreeSenders   int      `json:"free_senders"` // connections for replication
 }
 
 const probeSQL = `select json_build_object(
@@ -83,6 +84,7 @@ const probeSQL = `select json_build_object(
  'start_time', extract(epoch from pg_postmaster_start_time())::text,
  'current_lsn', case when pg_is_in_recovery() then '0/0' else pg_current_wal_lsn()::text end,
  'free_slots', current_setting('max_replication_slots')::int - (select count(*) from pg_replication_slots),
+ 'free_senders', current_setting('max_wal_senders')::int - (select count(*) from pg_stat_replication),
  'slots', (select coalesce(json_agg(slot_name), '[]') from pg_replication_slots where slot_type = 'physical'));
 select current_setting('server_version_num')::int >= 170000 as has_summaries \gset
 \if :has_summaries
@@ -150,6 +152,16 @@ func (i *Info) Supported() error {
 		return errors.New("wal_level is minimal; it must be replica or logical")
 	case i.FreeSlots < 1:
 		return errors.New("all replication slots are in use; a backup needs a free one while it runs. Raise max_replication_slots")
+	}
+	return nil
+}
+
+// Beside explains why a second backup can't run beside a full one, or returns nil. Each
+// needs a slot and two connections, and the marker of either needs a slot for a moment.
+// The full one may not have taken its second connection yet.
+func (i *Info) Beside() error {
+	if i.FreeSlots < 2 || i.FreeSenders < 3 {
+		return errors.New("a small backup can't be taken while a full one is being read: it needs two free replication slots and three free replication connections. Raise max_replication_slots and max_wal_senders, for example to 10")
 	}
 	return nil
 }

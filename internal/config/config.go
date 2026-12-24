@@ -86,7 +86,7 @@ type Server struct {
 	PasswordFile    string  `toml:"password_file"` // in .pgpass format
 	CPUs            float64 `toml:"cpus"`          // Docker only
 	Memory          string  `toml:"memory"`        // Docker only
-	MaxRate         string  `toml:"max_rate"`
+	MaxRate         string  `toml:"max_rate"`      // or NoLimit
 	Checkpoint      string  `toml:"checkpoint"`
 	Compression     string  `toml:"compression"`
 	MinFreeGB       float64 `toml:"min_free_gb"`
@@ -273,6 +273,9 @@ func or[T comparable](v *T, def T) {
 	}
 }
 
+// NoLimit is the MaxRate that lets a backup read as fast as it can.
+const NoLimit = "none"
+
 func (s *Server) check() error {
 	or(&s.Host, "127.0.0.1")
 	or(&s.Port, 5432)
@@ -282,6 +285,7 @@ func (s *Server) check() error {
 	or(&s.Database, "postgres")
 	or(&s.Checkpoint, "spread")
 	or(&s.Compression, "zstd:1")
+	or(&s.MaxRate, "25M")
 	or(&s.MinFreeGB, 5)
 	or(&s.CPUs, 1)
 	or(&s.Memory, "512m")
@@ -292,8 +296,8 @@ func (s *Server) check() error {
 		return errors.New(`checkpoint must be "spread" or "fast"`)
 	case !compRE.MatchString(s.Compression):
 		return errors.New(`compression must be "zstd:1" to "zstd:19", "lz4", "lz4:1" to "lz4:12", "gzip:1" to "gzip:9", or "none"`)
-	case s.MaxRate != "" && !rateRE.MatchString(s.MaxRate):
-		return errors.New(`max_rate must look like "100M"`)
+	case s.MaxRate != NoLimit && !rateRE.MatchString(s.MaxRate):
+		return errors.New(`max_rate must look like "50M", or be "none"`)
 	case !memRE.MatchString(s.Memory):
 		return errors.New(`memory must look like "512m"`)
 	case s.CPUs < 0 || s.MinFreeGB < 0 || s.DumpMaxMinutes < 0:

@@ -1,7 +1,8 @@
 # pgstash configuration. Copy to /etc/pgstash/config.toml and adjust.
 
 # Backups are written here before they are uploaded, unencrypted. Only the
-# account that runs pgstash can read the directory.
+# account that runs pgstash can read the directory. If you can, put it on another disk
+# than the database: writing a full backup then can't slow the database down.
 spool_dir = "/var/lib/pgstash"
 
 [storage]
@@ -49,7 +50,9 @@ public_keys = [
 #   select pg_reload_conf();
 #
 # pgstash keeps one replication slot on the server as a marker. It holds no WAL.
-# Leave two more slots (max_replication_slots) free for running backups.
+# Leave three more slots (max_replication_slots) and five replication connections
+# (max_wal_senders) free, so that small backups can go on while a full one is read.
+# PostgreSQL's defaults of 10 are enough.
 [[server]]
 name = "production"
 docker_container = "postgres" # leave out for a native install
@@ -61,8 +64,8 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # database = "postgres"       # any database the user can connect to
 
 # Schedule, in the time zone of this machine. Full and daily backups are taken at
-# night. While a full backup is being read, but not while it uploads, no other
-# backup of that server is taken. Only one server is read completely at a time.
+# night. Small backups go on while a full one is read and uploaded. Only one server is
+# read completely at a time.
 # If the weekly full backup fails, the next night has another try.
 # every = "30m"               # or "15m", "1h"
 # night = "03:00"
@@ -82,7 +85,8 @@ password_file = "/etc/pgstash/pgpass" # .pgpass format, chmod 600
 # Limits. They apply to the backup programs, not to PostgreSQL itself.
 # cpus = 1                    # Docker only
 # memory = "512m"             # Docker only
-# max_rate = "100M"           # read at most this much per second
+# max_rate = "25M"            # read at most this much per second, or "none". A full
+#                             # backup of 100 GB takes more than an hour at 25M
 # checkpoint = "spread"       # "fast" starts sooner but writes more at once
 # compression = "zstd:1"      # up to zstd:19, lz4, gzip:1 to gzip:9, or none
 # min_free_gb = 5             # stop rather than fill the disk

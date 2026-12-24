@@ -4,12 +4,14 @@ package integration
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -89,6 +91,94 @@ func TestBackupDuringUpload(t *testing.T) {
 			t.Errorf("restored %s, want %s", got, r.want)
 		}
 		mustDocker(t, "exec", m.name, "rm", "-rf", "/restore/data")
+	}
+}
+
+// Small backups also go on while a full one is still being read. Everything can be
+// restored, and the full one contains what changed until its end.
+func TestBackupDuringFullRead(t *testing.T) {
+	for _, image := range []string{"postgres:17", "postgres:18", "postgres:19"} {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t, image, 3)
+			c, err := config.Load(s.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x, err := backup.Open(c, &c.Servers[0], "it", slog.New(slog.NewTextHandler(t.Output(), nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer x.Close()
+			ctx := t.Context()
+			n := 0
+			take := func(class string, ancestors ...*repo.Manifest) (*repo.Manifest, string) {
+				t.Helper()
+				n++
+				s.sql(fmt.Sprintf("update pgbench_accounts set abalance = %d where aid %% 1000 = %d", n, n))
+				sum := s.sql(checksum)
+				m, err := x.Take(ctx, class)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got, want []string
+				for _, a := range m.Ancestors {
+					got = append(got, a.ID)
+				}
+				for _, a := range ancestors {
+					want = append(want, a.ID)
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("the %s backup builds on %v, want %v", class, got, want)
+				}
+				return m, sum
+			}
+			first, _ := take("full")
+
+			c.Servers[0].MaxRate = "2M"
+			type result struct {
+				u   *backup.Upload
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				u, err := x.Read(ctx, "full")
+				done <- result{u, err}
+			}()
+			reading := func() bool {
+				return s.sql("select count(*) from pg_stat_progress_basebackup where phase = 'streaming database files'") == "1"
+			}
+			eventually(t, "the full backup", reading)
+			hourly, wantHourly := take("hourly4", first)
+			frequent, wantFrequent := take("frequent", first, hourly)
+			if !reading() {
+				t.Fatal("the full backup was not being read any more, so this test shows nothing")
+			}
+			r := <-done
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			full := r.u.Manifest()
+			between, wantBetween := take("frequent", first, hourly, frequent)
+			if err := r.u.Publish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			last, wantLast := take("frequent", full)
+			s.expectClean()
+
+			m := s.newMachine("postgres")
+			for _, r := range []struct{ id, want string }{
+				{hourly.ID, wantHourly}, {frequent.ID, wantFrequent}, {full.ID, wantFrequent}, {between.ID, wantBetween}, {last.ID, wantLast}, {"latest", wantLast},
+			} {
+				if _, err := m.restore(s.keys[0], r.id); err != nil {
+					t.Fatal(err)
+				}
+				if got := m.query(checksum); got != r.want {
+					t.Errorf("restored %s from %s, want %s", got, r.id, r.want)
+				}
+				mustDocker(t, "exec", m.name, "rm", "-rf", "/restore/data")
+			}
+		})
 	}
 }
 
