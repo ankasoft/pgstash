@@ -239,6 +239,29 @@ func TestFullFailsAtTheStart(t *testing.T) {
 	}
 }
 
+// A dump that waits for the end of a full backup wakes the loop all the time. A small
+// backup that failed is still not tried before the next tick.
+func TestFailedSmallOneWaitsForTheTick(t *testing.T) {
+	w := newWorld(t, "")
+	st := state.Load(t.TempDir())
+	st.Add(&repo.Manifest{Class: repo.ClassFull, StartedAt: w.now.Add(-7 * 24 * time.Hour)})
+	x := &reader{st: st, now: func() time.Time { return w.now }, read: make(chan struct{}), failSmall: errors.New("no free slot")}
+	wakes := 0
+	w.r.sleep = func(ctx context.Context, until time.Time, done <-chan error, wake func() bool) (error, bool) {
+		if wakes++; wakes == 40 {
+			close(x.read)
+			return <-done, true
+		}
+		w.now = w.now.Add(2 * time.Minute)
+		return nil, false
+	}
+	wk := &work{Runner: w.r, server: &w.r.cfg.Servers[0], x: x, state: st}
+	wk.loop(t.Context())
+	if len(x.took) != 4 { // from 03:30 to 04:18: 03:30, 03:45, 04:00, 04:15
+		t.Errorf("tried %d times: %q", len(x.took), x.took)
+	}
+}
+
 func TestStatusAfterALongFullBackup(t *testing.T) {
 	w := newWorld(t, "")
 	s := &w.r.cfg.Servers[0]
@@ -315,7 +338,8 @@ type reader struct {
 	took []string // except full ones
 	fail error    // of a full one
 
-	fulls int
+	fulls     int
+	failSmall error
 }
 
 func (r *reader) Prune(context.Context) error { return nil }
@@ -335,6 +359,9 @@ func (r *reader) Read(_ context.Context, class string) (func(context.Context) er
 	} else {
 		at = r.now()
 		r.took = append(r.took, class)
+		if r.failSmall != nil {
+			return nil, r.failSmall
+		}
 	}
 	return func(context.Context) error { return r.st.Add(&repo.Manifest{Class: class, StartedAt: at}) }, nil
 }

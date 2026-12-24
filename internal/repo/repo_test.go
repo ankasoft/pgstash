@@ -416,7 +416,7 @@ func TestOrder(t *testing.T) {
 	}
 	// Nobody knows when an unreadable one ended. It may be the newest.
 	unknown := Ref{Class: ClassFull, ID: NewID(now.Add(-5 * time.Hour))}
-	s.Stored[unknown] = now
+	s.Stored[unknown] = now.Add(-time.Hour - 20*time.Second) // the clocks differ a bit
 	if s.Compare(unknown, after.Ref()) <= 0 {
 		t.Error("an unreadable backup may be newer")
 	}

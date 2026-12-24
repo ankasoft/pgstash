@@ -428,12 +428,14 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 
 // settleEnd makes sure that a backup with newer data than another also has the later end.
 // Both can end at almost the same time, and pg_basebackup may need a while to receive the
-// last WAL. Only backups that overlap matter, so the server was not rolled back between.
+// last WAL. Only backups that overlap are compared: the server can't have been rolled back
+// between those, which would have moved its WAL position back.
 func settleEnd(m *repo.Manifest, others []*repo.Manifest) {
 	end, err := repo.ParseLSN(m.Postgres.EndLSN)
+	ended := m.EndedAt
 	for _, o := range others {
 		other, err2 := repo.ParseLSN(o.Postgres.EndLSN)
-		if err != nil || err2 != nil || o.EndedAt.Before(m.StartedAt) {
+		if err != nil || err2 != nil || o.EndedAt.Before(m.StartedAt) || o.StartedAt.After(ended) {
 			continue
 		}
 		if end < other && !m.EndedAt.Before(o.EndedAt) {

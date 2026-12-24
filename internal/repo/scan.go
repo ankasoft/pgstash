@@ -196,11 +196,17 @@ func (s *Scan) Compare(a, b Ref) int {
 	return cmp.Or(s.asOf(a).Compare(s.asOf(b)), strings.Compare(a.ID, b.ID))
 }
 
-// asOf returns when a backup ended. If that isn't known, or if the clock was ahead then,
-// it is when storage received the backup, which is never too early.
+// skew is how much the clocks of the database server and of storage may differ.
+const skew = time.Minute
+
+// asOf returns when a backup ended. If the clock was ahead then, it is when storage
+// received the backup. If the end isn't known, it is the latest that is possible.
 func (s *Scan) asOf(ref Ref) time.Time {
 	t, stored := s.ended[ref], s.Stored[ref]
-	if t.IsZero() || t.After(stored.Add(time.Minute)) {
+	if t.IsZero() {
+		return stored.Add(skew)
+	}
+	if t.After(stored.Add(skew)) {
 		return stored
 	}
 	return t
