@@ -1,0 +1,28 @@
+name: install
+# Installs a release the way the README says, right after it was published.
+on:
+  release:
+    types: [published]
+  workflow_dispatch: # checks the newest release again
+permissions:
+  contents: read
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        image: ["debian:13", "alpine:3"]
+        old: ["", v0.1.0-alpha]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          version=${TAG:-$(gh release view --json tagName -q .tagName)}
+          docker run --rm -v "$PWD/test:/test:ro" "$IMAGE" /test/install.sh "$version" "$OLD"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          IMAGE: ${{ matrix.image }}
+          OLD: ${{ matrix.old }}
