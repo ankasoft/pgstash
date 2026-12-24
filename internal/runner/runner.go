@@ -324,8 +324,10 @@ type work struct {
 
 	full  chan error // the result of a full backup that is under way, or nil
 	since time.Time  // when that one began
-	next  time.Time  // no scheduled small backup before this, because one failed
-	errs  []error
+
+	failed string    // the class of the last small backup, if it failed
+	next   time.Time // when a scheduled one of that class may be taken again
+	errs   []error
 
 	manual bool  // someone waits for the full backup, and hears about its result
 	result error // of that one
@@ -403,7 +405,7 @@ func (w *work) loop(ctx context.Context) {
 			}
 			if now, id := w.request(w.server); now != "" && now == class {
 				claim(id) // this is it, also if it came just now; don't take it twice
-			} else if class != repo.ClassFull && w.now().Before(w.next) {
+			} else if class != "" && class == w.failed && w.now().Before(w.next) {
 				class = "" // a waiting request wakes us every few seconds
 			}
 		}
@@ -413,8 +415,9 @@ func (w *work) loop(ctx context.Context) {
 		} else if class != "" {
 			busy = true
 			err := w.small(ctx, class)
+			w.failed = ""
 			if err != nil {
-				w.next = schedule.NextTick(w.now())
+				w.failed, w.next = class, schedule.NextTick(w.now())
 			}
 			w.finish(ctx, class, err)
 		}

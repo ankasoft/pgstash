@@ -102,6 +102,10 @@ type Session struct {
 	// has acted on that.
 	book  sync.Mutex
 	reads int // how many programs may be reading from the server. book protects it
+	// servers says when the server that a backup is from was started, by backup ID. It has
+	// only backups for which we know that this server was not rolled back until their end.
+	// book protects it.
+	servers map[string]string
 
 	mu     sync.Mutex
 	active []*repo.Manifest // read, but not published yet
@@ -141,7 +145,7 @@ func Open(c *config.Config, s *config.Server, version string, log *slog.Logger) 
 		}
 		return nil, err
 	}
-	return &Session{State: state.Load(dir), cfg: c, server: s, repo: r, to: to, version: version, log: log, dir: dir, lock: lock}, nil
+	return &Session{State: state.Load(dir), cfg: c, server: s, repo: r, to: to, version: version, log: log, dir: dir, lock: lock, servers: map[string]string{}}, nil
 }
 
 // Close releases the lock. No upload may be running.
@@ -410,13 +414,21 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	x.end()
 	read = true
 	uploading, published := x.since(j.published)
-	settleEnd(m, append(slices.Clone(uploading), published...))
 	x.note(notes(info, bm, conf))
 	before, markErr := writeMarker(ctx, j.t, info, m, uploading, published)
 	if parent != nil && !before[markOf(parent.ID)] {
 		return nil, errors.Join(errors.New("the server no longer has its record of the parent backup. It may have been rolled back during this backup, so the result can't be trusted"), markErr)
 	}
-	if markErr != nil {
+	if markErr == nil {
+		var same []*repo.Manifest
+		for _, o := range append(slices.Clone(uploading), published...) {
+			if x.servers[o.ID] == info.StartTime {
+				same = append(same, o)
+			}
+		}
+		settleEnd(m, same)
+		x.servers[m.ID] = info.StartTime
+	} else {
 		x.log.Warn("incremental backups can't build on this one, because its marker could not be stored on the server", "error", markErr)
 	}
 	x.log.Info("read finished, uploading", "class", class, "took", time.Since(m.StartedAt).Round(time.Second))
@@ -428,8 +440,8 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 
 // settleEnd makes sure that a backup with newer data than another also has the later end.
 // Both can end at almost the same time, and pg_basebackup may need a while to receive the
-// last WAL. Only backups that overlap are compared: the server can't have been rolled back
-// between those, which would have moved its WAL position back.
+// last WAL. The others must be from the same server process: after a rollback, the WAL
+// position is lower although the data is newer.
 func settleEnd(m *repo.Manifest, others []*repo.Manifest) {
 	end, err := repo.ParseLSN(m.Postgres.EndLSN)
 	ended := m.EndedAt
