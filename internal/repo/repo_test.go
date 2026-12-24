@@ -388,3 +388,36 @@ func TestInvalidChainsAreRejected(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A full backup that began first and ended last has the newest data.
+func TestOrder(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	at := func(began, ended time.Duration) func(*Manifest) {
+		return func(m *Manifest) {
+			m.ID, m.StartedAt, m.EndedAt = NewID(now.Add(-began)), now.Add(-began), now.Add(-ended)
+		}
+	}
+	during := f.child(t, f.m, ClassFrequent, "0/3000028", at(3*time.Hour, 3*time.Hour))
+	long := f.child(t, f.m, ClassDaily, "0/3000028", at(4*time.Hour, 2*time.Hour))
+	after := f.child(t, f.m, ClassFrequent, "0/4000028", at(time.Hour, time.Hour))
+	s, err := f.repo.Scan(t.Context(), "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range s.Usable {
+		if m.ID != f.m.ID {
+			got = append(got, m.ID)
+		}
+	}
+	if want := []string{during.ID, long.ID, after.ID}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// Nobody knows when an unreadable one ended. It may be the newest.
+	unknown := Ref{Class: ClassFull, ID: NewID(now.Add(-5 * time.Hour))}
+	s.Stored[unknown] = now.Add(-time.Hour - 20*time.Second) // the clocks differ a bit
+	if s.Compare(unknown, after.Ref()) <= 0 {
+		t.Error("an unreadable backup may be newer")
+	}
+}

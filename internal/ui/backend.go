@@ -153,17 +153,11 @@ func (l *local) timerState() string {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		l.timer, l.checked = timerOff, time.Now()
-		if l.scheduled(ctx) {
+		if systemd.Serves(ctx, l.path) {
 			l.timer = timerOn
 		}
 	}
 	return l.timer
-}
-
-// scheduled reports whether the timer is on and serves our configuration.
-func (l *local) scheduled(ctx context.Context) bool {
-	path, err := filepath.Abs(l.path)
-	return err == nil && systemd.Available() && systemd.Config() == path && systemd.Active(ctx)
 }
 
 func (l *local) overview() overview {
@@ -239,7 +233,7 @@ func (l *local) ask(ctx context.Context, server, class string) error {
 	}
 	// If the timer is on, its pgstash must do it: during the hours a full backup
 	// uploads, only that one can go on with the scheduled ones.
-	if l.scheduled(ctx) {
+	if systemd.Serves(ctx, l.path) {
 		err = systemd.StartNow(ctx)
 	} else {
 		_, err = job.Start(ctx, job.Spec{Title: "Back up " + server, Args: []string{"run", "--requested", id, "--config", l.path}, Gentle: true}, nil)

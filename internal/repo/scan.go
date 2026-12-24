@@ -57,6 +57,7 @@ type Scan struct {
 	Clock  time.Time
 
 	objects map[Ref][]store.Object
+	ended   map[Ref]time.Time // by the clock of the database server
 }
 
 // Servers returns the names of all servers that have something in storage.
@@ -93,7 +94,7 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 	if !ValidServerName(server) {
 		return nil, fmt.Errorf("invalid server name %q", server)
 	}
-	s := &Scan{objects: map[Ref][]store.Object{}, Stored: map[Ref]time.Time{}}
+	s := &Scan{objects: map[Ref][]store.Object{}, Stored: map[Ref]time.Time{}, ended: map[Ref]time.Time{}}
 	type manifest struct {
 		ref  Ref
 		key  string
@@ -154,6 +155,7 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 			continue
 		}
 		known[m.ID] = m
+		s.ended[m.Ref()] = m.EndedAt
 		err := complete(m, s.objects[found[i].ref])
 		if err != nil {
 			// If it was published while we were listing, we may have seen its
@@ -188,16 +190,23 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 	return s, nil
 }
 
-// Compare puts backups in the order in which they began.
+// Compare puts backups in the order of the data they contain, which is as new as the end
+// of the backup. Small ones can begin after a full one and end before it.
 func (s *Scan) Compare(a, b Ref) int {
-	return cmp.Or(s.started(a).Compare(s.started(b)), strings.Compare(a.ID, b.ID))
+	return cmp.Or(s.asOf(a).Compare(s.asOf(b)), strings.Compare(a.ID, b.ID))
 }
 
-// started returns when a backup began. If the clock was ahead then, it is when
-// storage received the backup. Otherwise it would stay the newest one for long.
-func (s *Scan) started(ref Ref) time.Time {
-	t, stored := IDTime(ref.ID), s.Stored[ref]
-	if t.After(stored.Add(time.Minute)) {
+// skew is how much the clocks of the database server and of storage may differ.
+const skew = time.Minute
+
+// asOf returns when a backup ended. If the clock was ahead then, it is when storage
+// received the backup. If the end isn't known, it is the latest that is possible.
+func (s *Scan) asOf(ref Ref) time.Time {
+	t, stored := s.ended[ref], s.Stored[ref]
+	if t.IsZero() {
+		return stored.Add(skew)
+	}
+	if t.After(stored.Add(skew)) {
 		return stored
 	}
 	return t

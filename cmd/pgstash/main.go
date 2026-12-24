@@ -29,6 +29,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/restore"
 	"github.com/ankasoft/pgstash/internal/runner"
 	"github.com/ankasoft/pgstash/internal/store"
+	"github.com/ankasoft/pgstash/internal/systemd"
 	"github.com/ankasoft/pgstash/internal/ui"
 )
 
@@ -219,7 +220,7 @@ func runBackup(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	m, err := runner.Backup(ctx, c, s, *class, version, log)
+	m, err := runner.Backup(ctx, c, s, *class, systemd.Serves(ctx, *cfg), version, log)
 	if err != nil {
 		return err
 	}

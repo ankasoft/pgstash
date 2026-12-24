@@ -192,7 +192,15 @@ Not included in physical backups:
 - The content of `UNLOGGED` tables, which PostgreSQL leaves out. `pgstash status` names the databases that have some. Add a dump if you need it.
 - TLS certificates and keys, and anything else outside the data directory. Since v0.1.1-alpha, configuration files such as those in `/etc/postgresql` are included. A restore puts them in a directory of their own, `config.from-backup`, and doesn't use them.
 
-A full backup is the only one that puts real load on the server. It is taken at night only. While it uploads, small backups go on.
+A full backup is the only one that puts real load on the server. It is taken at night only, and small backups go on meanwhile. It reads at most 25 MB/s, so that the database stays fast:
+
+| Database | Reading at 25 MB/s |
+|---|---|
+| 10 GB | 7 minutes |
+| 100 GB | 1 hour 10 minutes |
+| 300 GB | 3 hours 30 minutes |
+
+You can change the limit in the settings, or with `max_rate`. If you raise it, put `spool_dir` on another disk than the database: writing the backup there disturbs the database more than reading it.
 
 Failures are reported by Telegram or webhook: once when a problem starts, once a day while it lasts, and when it is solved. A machine that is down can't report anything. Set `ping_url` to a service such as [Healthchecks](https://healthchecks.io), which notices when backups stop.
 

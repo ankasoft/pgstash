@@ -173,6 +173,12 @@ func Remove(ctx context.Context) error {
 	return systemctl(ctx, "daemon-reload")
 }
 
+// Serves reports whether the timer is running with this configuration file.
+func Serves(ctx context.Context, config string) bool {
+	path, err := filepath.Abs(config)
+	return err == nil && Available() && Config() == path && Active(ctx)
+}
+
 // Active reports whether the timer is running.
 func Active(ctx context.Context) bool {
 	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", timer).Run() == nil

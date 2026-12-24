@@ -262,7 +262,7 @@ func (s *backupScreen) info(a *app) *serverInfo {
 
 var takes = []struct{ class, name, text string }{
 	{repo.ClassFrequent, "What changed since the last backup", "Small and quick. Hardly any load."},
-	{repo.ClassFull, "Everything (full backup)", "Reads the whole server. This is the only physical backup that puts real load on it. Small backups wait while it is being read, and go on while it uploads."},
+	{repo.ClassFull, "Everything (full backup)", "Reads the whole server. This is the only physical backup that puts real load on it. Small backups go on meanwhile."},
 	{repo.ClassDump, "pg_dump of all databases", "Reads all data through SQL and holds back VACUUM as long as it runs. No other backup of this server is taken meanwhile. The user needs the right to read everything."},
 }
 

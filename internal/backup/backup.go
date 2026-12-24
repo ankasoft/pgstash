@@ -84,8 +84,8 @@ func spoolNames(compression string) (base, wal string) {
 	return base, wal
 }
 
-// Session holds a server's lock while backups of it are taken, one read at a
-// time. Uploads may go on during later reads.
+// Session holds a server's lock while backups of it are taken. Small ones may be read
+// and uploaded while a full one is, but only one at a time.
 type Session struct {
 	State *state.State
 
@@ -98,8 +98,14 @@ type Session struct {
 	dir     string // the server's own directory below spool_dir
 	lock    *os.File
 
+	// book is held while a backup looks at the others and at the marker, and until it
+	// has acted on that.
+	book  sync.Mutex
+	reads int // how many programs may be reading from the server. book protects it
+
 	mu     sync.Mutex
 	active []*repo.Manifest // read, but not published yet
+	recent []*repo.Manifest // published in this session
 }
 
 // Dir is where everything about a server is kept on this machine.
@@ -159,6 +165,23 @@ func (x *Session) uploading() []*repo.Manifest {
 	return slices.Clone(x.active)
 }
 
+// since returns what is being uploaded now, and all published backups, if published
+// was right some time ago. Nobody else publishes any, because we have the lock.
+func (x *Session) since(published []*repo.Manifest) (uploading, all []*repo.Manifest) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return slices.Clone(x.active), append(slices.Clone(published), x.recent...)
+}
+
+// newFull reports whether this session published a full backup that is not in the list.
+func (x *Session) newFull(published []*repo.Manifest) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return slices.ContainsFunc(x.recent, func(m *repo.Manifest) bool {
+		return m.Class == repo.ClassFull && !slices.ContainsFunc(published, func(p *repo.Manifest) bool { return p.ID == m.ID })
+	})
+}
+
 // Prune deletes backups that are no longer needed.
 func (x *Session) Prune(ctx context.Context, dryRun bool) (retain.Result, error) {
 	var ids []string
@@ -179,7 +202,8 @@ type job struct {
 	m    *repo.Manifest
 }
 
-// begin cleans up after a run that died, and asks the server about itself.
+// begin cleans up after a run that died, and asks the server about itself. The caller
+// holds book, and calls end when nothing reads from the server any more.
 func (x *Session) begin(ctx context.Context, class string) (*job, error) {
 	t, err := NewTarget(ctx, x.cfg, x.server)
 	if err != nil {
@@ -188,18 +212,26 @@ func (x *Session) begin(ctx context.Context, class string) (*job, error) {
 	if class == repo.ClassDump {
 		t.Conn.User = x.server.DumpUser
 	}
-	// We hold the lock and nothing else is reading, so any program still running
-	// and any directory without an upload belongs to a run that died.
-	if err := t.Runner.Reap(ctx); err != nil {
-		return nil, err
-	}
-	if err := removeLeftovers(x.dir, x.uploading(), x.log); err != nil {
-		return nil, err
+	if x.reads == 0 {
+		// We hold the lock and nothing else is reading, so any program still running
+		// and any directory without an upload belongs to a run that died.
+		if err := t.Runner.Reap(ctx); err != nil {
+			return nil, err
+		}
+		if err := removeLeftovers(x.dir, x.uploading(), x.log); err != nil {
+			return nil, err
+		}
 	}
 	info, err := pg.Probe(ctx, t.Runner, t.Conn)
 	if err != nil {
 		return nil, err
 	}
+	if x.reads > 0 {
+		if err := info.Beside(); err != nil {
+			return nil, err
+		}
+	}
+	x.reads++
 	started := time.Now().UTC().Truncate(time.Second)
 	m := &repo.Manifest{
 		ToolVersion: x.version, ID: repo.NewID(started), Server: x.server.Name, Class: class, StartedAt: started,
@@ -215,12 +247,18 @@ func (x *Session) begin(ctx context.Context, class string) (*job, error) {
 	return &job{t: t, info: info, m: m}, nil
 }
 
+// end says that nothing of a job reads from the server any more. The caller holds book.
+func (x *Session) end() { x.reads-- }
+
 // reading notes that the server is about to do real work.
 func (x *Session) reading(class string) error {
 	return x.State.Started(class, time.Now())
 }
 
 func (x *Session) published(m *repo.Manifest) {
+	x.mu.Lock()
+	x.recent = append(x.recent, m)
+	x.mu.Unlock()
 	if err := x.State.Add(m); err != nil {
 		x.log.Warn("could not save the state", "error", err)
 	}
@@ -250,12 +288,24 @@ type Upload struct {
 // Manifest describes the backup.
 func (u *Upload) Manifest() *repo.Manifest { return u.m }
 
-// Read reads a physical backup from the server. The caller must publish it.
-func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error) {
+// plan is what a backup needs to know before it reads anything.
+type plan struct {
+	*job
+	parent    *repo.Manifest // nil for a full backup
+	published []*repo.Manifest
+}
+
+// plan decides what a backup builds on. The caller holds book, and calls end later.
+func (x *Session) plan(ctx context.Context, class string) (_ *plan, err error) {
 	j, err := x.begin(ctx, class)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			x.end()
+		}
+	}()
 	s, info, m := x.server, j.info, j.m
 	if err := info.Supported(); err != nil {
 		return nil, err
@@ -280,7 +330,12 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 		if parent, err = chooseParent(x.dir, class, published, info, s.Name, m.Encryption.Recipients, time.Now()); err != nil {
 			var np *NoParentError
 			if errors.As(err, &np) {
-				x.State.Change(func() { x.State.NeedsFull = np.Reason })
+				x.State.Change(func() {
+					// A full one that was published after the listing solves it.
+					if !x.newFull(published) {
+						x.State.NeedsFull = np.Reason
+					}
+				})
 			}
 			return nil, err
 		}
@@ -288,6 +343,26 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	if n := len(published); n > 0 && len(marks) > 0 && !marks[markOf(published[n-1].ID)] {
 		x.log.Warn("the newest backup is not part of this server's history. Either the server was rolled back, or another one stores its backups under the same name", "id", published[n-1].ID)
 	}
+	return &plan{j, parent, published}, nil
+}
+
+// Read reads a physical backup from the server. The caller must publish it.
+func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error) {
+	x.book.Lock()
+	j, err := x.plan(ctx, class)
+	x.book.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	read := false
+	defer func() {
+		if !read {
+			x.book.Lock()
+			defer x.book.Unlock()
+			x.end()
+		}
+	}()
+	s, info, m, parent := x.server, j.info, j.m, j.parent
 
 	u := &Upload{x: x, m: m, work: filepath.Join(x.dir, m.ID)}
 	if err := os.Mkdir(u.work, 0o700); err != nil {
@@ -311,7 +386,7 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	if err := baseBackup(ctx, j.t, u.work, parentManifest); err != nil {
 		return nil, err
 	}
-	m.EndedAt = time.Now().UTC().Truncate(time.Second)
+	m.EndedAt = time.Now().UTC().Truncate(time.Millisecond)
 	base, wal := spoolNames(s.Compression)
 	bm, err := checkSpool(u.work, base, wal)
 	if err != nil {
@@ -329,11 +404,18 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	}
 	conf := ReadSettings(ctx, j.t, info, bm)
 	u.conf = conf.Tar
+	// Other backups may have been taken since this one began, maybe for hours.
+	x.book.Lock()
+	defer x.book.Unlock()
+	x.end()
+	read = true
+	uploading, published := x.since(j.published)
 	x.note(notes(info, bm, conf))
 	before, markErr := writeMarker(ctx, j.t, info, m, uploading, published)
 	if parent != nil && !before[markOf(parent.ID)] {
 		return nil, errors.Join(errors.New("the server no longer has its record of the parent backup. It may have been rolled back during this backup, so the result can't be trusted"), markErr)
 	}
+	settleEnd(m, append(slices.Clone(uploading), published...), before)
 	if markErr != nil {
 		x.log.Warn("incremental backups can't build on this one, because its marker could not be stored on the server", "error", markErr)
 	}
@@ -342,6 +424,27 @@ func (x *Session) Read(ctx context.Context, class string) (_ *Upload, err error)
 	x.active = append(x.active, m)
 	x.mu.Unlock()
 	return u, nil
+}
+
+// settleEnd makes sure that a backup with newer data than another also has the later end.
+// Both can end at almost the same time, and pg_basebackup may need a while to receive the
+// last WAL. Only backups in the server's marker are compared: after a rollback, the WAL
+// position is lower than that of a lost backup, although the data is newer.
+func settleEnd(m *repo.Manifest, others []*repo.Manifest, marks map[string]bool) {
+	end, err := repo.ParseLSN(m.Postgres.EndLSN)
+	ended := m.EndedAt
+	for _, o := range others {
+		other, err2 := repo.ParseLSN(o.Postgres.EndLSN)
+		if err != nil || err2 != nil || !marks[markOf(o.ID)] || o.EndedAt.Before(m.StartedAt) || o.StartedAt.After(ended) {
+			continue
+		}
+		if end < other && !m.EndedAt.Before(o.EndedAt) {
+			m.EndedAt = o.EndedAt.Add(-time.Millisecond)
+		}
+		if end > other && !m.EndedAt.After(o.EndedAt) {
+			m.EndedAt = o.EndedAt.Add(time.Millisecond)
+		}
+	}
 }
 
 // note saves what people should know about the newest backup, and logs what is new.
@@ -431,7 +534,7 @@ func baseBackup(ctx context.Context, t *Target, job, parentManifest string) erro
 		// The files are temporary, so forcing them to disk would only add load.
 		"--no-sync",
 	}
-	if s.MaxRate != "" {
+	if s.MaxRate != config.NoLimit {
 		args = append(args, "--max-rate", s.MaxRate)
 	}
 	mounts := append(t.Conn.Mounts(), pg.Mount{Path: job})

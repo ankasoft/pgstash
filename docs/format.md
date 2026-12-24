@@ -114,8 +114,11 @@ select pg_drop_replication_slot(slot_name) from pg_replication_slots
  where slot_name like 'pgstash\_%' and not active;
 ```
 
-A backup that takes long to upload doesn't hold up the others. They go on with the
-old chain until the new full backup is published, and then move to that one.
+A full backup that takes long doesn't hold up the others. They go on with the old
+chain until the new full backup is published, and then move to that one.
+
+A backup restores the state at its end, which is `ended_at`. That is why the newest
+backup is the one that ended last, even if a smaller one began after it.
 
 ## Which backups are deleted
 

@@ -131,6 +131,13 @@ func Server(ctx context.Context, c *config.Config, s *config.Server) (note strin
 	if !i.SummarizeWAL {
 		note += ", summarize_wal is off: only full backups are possible"
 	}
+	if !backup.HasMarker(i.Slots, s.Name) {
+		i.FreeSlots-- // it will take one
+	}
+	i.FreeSlots, i.FreeSenders = i.FreeSlots-1, i.FreeSenders-2 // for the full one
+	if i.Beside() != nil {
+		note += ", too few replication slots or connections are free for small backups during a full one (max_replication_slots, max_wal_senders)"
+	}
 	conf := backup.ReadSettings(ctx, t, i, nil)
 	if len(conf.Files) > 0 {
 		note += ", backups include " + strings.Join(conf.Files, ", ")

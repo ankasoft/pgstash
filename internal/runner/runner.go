@@ -189,7 +189,7 @@ func (c *crowd) join() bool {
 }
 
 // RunAsked takes only the backup that was requested with this ID. While a full one
-// is being uploaded, small ones are taken as scheduled, because the timer can't.
+// is under way, small ones are taken as scheduled, because the timer can't.
 func (r *Runner) RunAsked(ctx context.Context, id string) error {
 	r.only, r.took = id, new(atomic.Bool)
 	err := r.Run(ctx)
@@ -211,7 +211,7 @@ func (r *Runner) RunAsked(ctx context.Context, id string) error {
 }
 
 // Run does everything that is due now. It goes on while a full backup of any
-// server is being uploaded: the timer doesn't start a second pgstash, and smaller
+// server is under way: the timer doesn't start a second pgstash, and smaller
 // backups must not wait for it.
 func (r *Runner) Run(ctx context.Context) error {
 	var mu sync.Mutex
@@ -322,8 +322,15 @@ type work struct {
 	x      session
 	state  *state.State
 
-	upload chan error // of a full backup, nil if there is none
+	full  chan error // the result of a full backup that is under way, or nil
+	since time.Time  // when that one began
+
+	failed string    // the class of the last small backup, if it failed
+	next   time.Time // when a scheduled one of that class may be taken again
 	errs   []error
+
+	manual bool  // someone waits for the full backup, and hears about its result
+	result error // of that one
 }
 
 // catchUp deals with what the last run left undone.
@@ -339,19 +346,27 @@ func (w *work) catchUp(ctx context.Context) {
 
 func (w *work) loop(ctx context.Context) {
 	defer func() {
-		if w.upload != nil { // it ends soon, because ctx has ended
-			w.finish(ctx, repo.ClassFull, <-w.upload)
+		if w.full != nil { // it ends soon, because ctx has ended
+			w.finish(ctx, repo.ClassFull, <-w.full)
 		}
 	}()
+	busy := false
 	for ctx.Err() == nil {
-		busy, h := false, w.state.History()
-		if w.upload != nil {
+		h := w.state.History()
+		if w.full != nil {
 			h.Read[repo.ClassFull] = w.now() // one at a time, even if it takes days
+			if !h.WaitsForFull() {
+				// Small ones go on, but a daily one beside it is of no use unless
+				// the full one needs more than a day.
+				h.Published[repo.ClassFull] = w.since
+			}
+		} else if h.Read[repo.ClassFull].Before(w.since) {
+			h.Read[repo.ClassFull] = w.since // it failed before it read anything
 		}
 		// scheduled returns what is due. In a run for requests that is nothing,
 		// except while the timer can't do its work because of us.
 		scheduled := func() string {
-			if w.only != "" && w.upload == nil {
+			if w.only != "" && w.full == nil {
 				return ""
 			}
 			return w.server.Schedule().Physical(w.now(), h)
@@ -372,7 +387,7 @@ func (w *work) loop(ctx context.Context) {
 			if claim(id) {
 				class = asked
 			}
-		case w.upload != nil:
+		case w.full != nil:
 			claim(id) // it is under way
 		case w.tryHeavy():
 			if claim(id) {
@@ -390,15 +405,25 @@ func (w *work) loop(ctx context.Context) {
 			}
 			if now, id := w.request(w.server); now != "" && now == class {
 				claim(id) // this is it, also if it came just now; don't take it twice
+			} else if class != "" && class == w.failed && w.now().Before(w.next) {
+				class = "" // a waiting request wakes us every few seconds
 			}
 		}
-		if class != "" {
+		if class == repo.ClassFull {
+			w.startFull(ctx)
+			busy = false // nothing to clean up before it ends
+		} else if class != "" {
 			busy = true
-			w.physical(ctx, class)
+			err := w.small(ctx, class)
+			w.failed = ""
+			if err != nil {
+				w.failed, w.next = class, schedule.NextTick(w.now())
+			}
+			w.finish(ctx, class, err)
 		}
 		due := w.only == "" && w.server.Schedule().DumpDue(w.now(), w.state.History())
 		asked, id = w.request(w.server) // that may have taken hours
-		if ctx.Err() == nil && (due || asked == repo.ClassDump) && w.tryHeavy() {
+		if ctx.Err() == nil && class != repo.ClassFull && (due || asked == repo.ClassDump) && w.tryHeavy() {
 			if asked == repo.ClassDump && claim(id) || due {
 				busy = true
 				err := w.x.Dump(ctx)
@@ -412,12 +437,13 @@ func (w *work) loop(ctx context.Context) {
 		if ctx.Err() == nil && busy && !w.prunedLately() {
 			w.fail(w.note(ctx, kindCleanup, w.x.Prune(ctx)))
 		}
-		if w.upload == nil {
+		busy = false
+		if w.full == nil {
 			return
 		}
 		wake := func() bool { return w.asked(w.server) != "" }
-		if err, done := w.sleep(ctx, schedule.NextTick(w.now()), w.upload, wake); done {
-			w.upload = nil
+		if err, done := w.sleep(ctx, schedule.NextTick(w.now()), w.full, wake); done {
+			w.full, busy = nil, true
 			w.finish(ctx, repo.ClassFull, err)
 		}
 	}
@@ -428,25 +454,35 @@ func (w *work) prunedLately() bool {
 	return ago >= 0 && ago < pruneEvery
 }
 
-// physical takes a backup. For a full one, the caller has locked heavy.
-func (w *work) physical(ctx context.Context, class string) {
-	publish, err := w.x.Read(ctx, class)
-	if class == repo.ClassFull {
+// startFull takes a full backup in the background. The caller has locked heavy, which is
+// released when everything is read.
+func (w *work) startFull(ctx context.Context) {
+	done := make(chan error, 1)
+	w.full, w.since = done, w.now()
+	go func() {
+		publish, err := w.x.Read(ctx, repo.ClassFull)
 		w.heavy.Unlock()
+		if err == nil {
+			err = publish(ctx)
+		}
+		done <- err
+	}()
+}
+
+func (w *work) small(ctx context.Context, class string) error {
+	publish, err := w.x.Read(ctx, class)
+	if err != nil {
+		return err
 	}
-	if err == nil && class == repo.ClassFull {
-		w.upload = make(chan error, 1)
-		go func(done chan<- error) { done <- publish(ctx) }(w.upload)
-		return
-	}
-	if err == nil {
-		err = publish(ctx)
-	}
-	w.finish(ctx, class, err)
+	return publish(ctx)
 }
 
 // finish records how a backup went.
 func (w *work) finish(ctx context.Context, class string, err error) {
+	if w.manual && class == repo.ClassFull {
+		w.result = err
+		return
+	}
 	if err == nil || ctx.Err() == nil {
 		w.state.Ended(class)
 	}
@@ -480,6 +516,8 @@ func (w *work) note(ctx context.Context, kind string, err error) error {
 	text, threshold := fmt.Sprintf("%s: %s failed.\n%v", name, kind, err), 1
 	var np *backup.NoParentError
 	switch {
+	case errors.As(err, &np) && w.full != nil:
+		text = fmt.Sprintf("%s: no incremental backups until the full one that is under way is published.\n%v", name, err)
 	case errors.As(err, &np):
 		// Nothing is tried until the next full backup, so this is the only
 		// chance to speak up.
@@ -495,8 +533,9 @@ func (w *work) desk() *alert.Desk {
 	return &alert.Desk{Server: w.server.Name, State: w.state, Notify: w.notify, Log: w.log, Now: w.now}
 }
 
-// Backup takes one backup because someone asked for it.
-func Backup(ctx context.Context, c *config.Config, s *config.Server, class, version string, log *slog.Logger) (*repo.Manifest, error) {
+// Backup takes one backup because someone asked for it. If the server has a schedule,
+// small backups go on during a full one, because the timer can't take them meanwhile.
+func Backup(ctx context.Context, c *config.Config, s *config.Server, class string, scheduled bool, version string, log *slog.Logger) (*repo.Manifest, error) {
 	r, err := New(c, version, log)
 	if err != nil {
 		return nil, err
@@ -509,7 +548,7 @@ func Backup(ctx context.Context, c *config.Config, s *config.Server, class, vers
 	if err := x.Learn(ctx); err != nil {
 		return nil, err
 	}
-	m, err := take(ctx, r, x, class)
+	m, err := take(ctx, r, x, s, class, scheduled)
 	if ctx.Err() != nil {
 		x.State.TryAgain(class, kindOf(class)) // being stopped doesn't count as tonight's backup
 	}
@@ -522,7 +561,7 @@ func Backup(ctx context.Context, c *config.Config, s *config.Server, class, vers
 	return m, nil
 }
 
-func take(ctx context.Context, r *Runner, x *backup.Session, class string) (*repo.Manifest, error) {
+func take(ctx context.Context, r *Runner, x *backup.Session, s *config.Server, class string, scheduled bool) (*repo.Manifest, error) {
 	if class != repo.ClassFull && class != repo.ClassDump {
 		return x.Take(ctx, class)
 	}
@@ -535,12 +574,41 @@ func take(ctx context.Context, r *Runner, x *backup.Session, class string) (*rep
 		defer r.heavy.Unlock()
 		return x.Take(ctx, class)
 	}
-	u, err := x.Read(ctx, class)
-	r.heavy.Unlock()
+	rs := &manualSession{realSession: realSession{x}}
+	if err := beside(ctx, r, rs, x.State, s, scheduled); err != nil {
+		return nil, err
+	}
+	return rs.full, nil
+}
+
+// manualSession remembers the full backup that was taken.
+type manualSession struct {
+	realSession
+	full *repo.Manifest
+}
+
+func (s *manualSession) Read(ctx context.Context, class string) (func(context.Context) error, error) {
+	u, err := s.Session.Read(ctx, class)
 	if err != nil {
 		return nil, err
 	}
-	return u.Manifest(), u.Publish(ctx)
+	if class == repo.ClassFull {
+		s.full = u.Manifest()
+	}
+	return u.Publish, nil
+}
+
+// beside takes a full backup, and small ones beside it if they are scheduled. The caller
+// has locked heavy.
+func beside(ctx context.Context, r *Runner, x session, st *state.State, s *config.Server, scheduled bool) error {
+	r.only = "none" // leave requests to the timer
+	w := &work{Runner: r, server: s, x: x, state: st, manual: true}
+	w.startFull(ctx)
+	if !scheduled {
+		return <-w.full
+	}
+	w.loop(ctx)
+	return w.result
 }
 
 // Report describes a server from what this machine remembers.
@@ -565,6 +633,9 @@ func Status(c *config.Config, s *config.Server, now time.Time) Report {
 	for class, b := range st.Published {
 		if class != repo.ClassDump && b.StartedAt.After(last) {
 			last = b.StartedAt
+		}
+		if class != repo.ClassDump && b.EndedAt.After(last) {
+			last = b.EndedAt // a full one may take hours
 		}
 	}
 	every := s.Schedule().Every

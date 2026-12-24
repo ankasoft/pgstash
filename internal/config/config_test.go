@@ -37,7 +37,7 @@ func TestLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := c.Servers[0]
-	if c.Storage.Prefix != "a/b/" || c.Storage.Region != "auto" || s.Port != 5432 || s.Checkpoint != "spread" || s.Compression != "zstd:1" || s.MinFreeGB != 5 {
+	if c.Storage.Prefix != "a/b/" || c.Storage.Region != "auto" || s.Port != 5432 || s.Checkpoint != "spread" || s.Compression != "zstd:1" || s.MinFreeGB != 5 || s.MaxRate != "25M" {
 		t.Errorf("unexpected defaults: %+v", c)
 	}
 	for name, change := range map[string][2]string{
@@ -56,6 +56,9 @@ func TestLoad(t *testing.T) {
 		if _, err := load(t, strings.Replace(valid, change[0], change[1], 1)); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	if c, err := load(t, strings.Replace(valid, `name = "prod"`, "name = \"prod\"\nmax_rate = \"none\"", 1)); err != nil || c.Servers[0].MaxRate != NoLimit {
+		t.Errorf("no limit: %v", err)
 	}
 	for _, v := range []string{"zstd:19", "gzip:6", "lz4", "lz4:12", "none"} {
 		if _, err := load(t, strings.Replace(valid, `name = "prod"`, "name = \"prod\"\ncompression = \""+v+"\"", 1)); err != nil {
