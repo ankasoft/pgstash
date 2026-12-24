@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
 	"github.com/BurntSushi/toml"
 
+	"github.com/ankasoft/pgstash/internal/crypt"
 	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/repo"
 	"github.com/ankasoft/pgstash/internal/retain"
@@ -33,6 +35,7 @@ type Config struct {
 	Encryption Encryption `toml:"encryption"`
 	Notify     Notify     `toml:"notify"`
 	Servers    []Server   `toml:"server"`
+	Drills     []Drill    `toml:"drill"`
 }
 
 // Unfinished reports whether c is still the example that the installer copies, or
@@ -114,6 +117,75 @@ type Server struct {
 	schedule schedule.Settings
 }
 
+// Drill says how the backups of a server are tested on this machine, which is not the
+// one that takes them: it has a private key.
+type Drill struct {
+	Server      string  `toml:"server"`
+	KeyFile     string  `toml:"key_file"`
+	WorkDir     string  `toml:"work_dir"`
+	DockerImage string  `toml:"docker_image"` // the official one if empty
+	Day         string  `toml:"day"`
+	At          string  `toml:"at"`
+	CPUs        float64 `toml:"cpus"`
+	MinFreeGB   float64 `toml:"min_free_gb"`
+	PingURL     string  `toml:"ping_url"` // requested after every test that passed
+
+	day time.Weekday
+	at  schedule.Clock
+}
+
+// Weekly returns when the test is due.
+func (d *Drill) Weekly() (time.Weekday, schedule.Clock) { return d.day, d.at }
+
+// Check fills in the defaults and says what is wrong.
+func (d *Drill) Check() (err error) {
+	or(&d.WorkDir, "/var/lib/pgstash-drill")
+	or(&d.Day, "monday")
+	or(&d.At, "12:00")
+	or(&d.CPUs, 2)
+	or(&d.MinFreeGB, 10)
+	switch {
+	case !repo.ValidServerName(d.Server):
+		return fmt.Errorf("server name %q is not valid: use the name from the machine that takes the backups", d.Server)
+	case !filepath.IsAbs(d.KeyFile):
+		return errors.New("key_file must be an absolute path")
+	case !filepath.IsAbs(d.WorkDir):
+		return errors.New("work_dir must be an absolute path")
+	case d.CPUs < 0 || d.MinFreeGB < 0:
+		return errors.New("cpus and min_free_gb must not be negative")
+	}
+	if d.day, err = weekday(d.Day); err != nil {
+		return fmt.Errorf("day %w", err)
+	}
+	if d.at, err = schedule.ParseClock(d.At); err != nil {
+		return fmt.Errorf("at: %w", err)
+	}
+	return checkPing(d.PingURL)
+}
+
+// Identities reads the private key.
+func (d *Drill) Identities() ([]age.Identity, error) {
+	if _, err := readPrivate(d.KeyFile); err != nil {
+		return nil, fmt.Errorf("key_file: %w", err)
+	}
+	return crypt.LoadIdentities(d.KeyFile)
+}
+
+func weekday(s string) (time.Weekday, error) {
+	i := slices.IndexFunc(weekdays, func(d string) bool { return strings.EqualFold(d, s) })
+	if i < 0 {
+		return 0, errors.New(`must be a day such as "sunday"`)
+	}
+	return time.Weekday(i), nil
+}
+
+func checkPing(url string) error {
+	if url != "" && !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+		return errors.New("ping_url must start with https://")
+	}
+	return nil
+}
+
 var (
 	rateRE = regexp.MustCompile(`^\d+[kM]?$`)
 	compRE = regexp.MustCompile(`^(zstd:([1-9]|1\d)|gzip:[1-9]|lz4(:([1-9]|1[0-2]))?|none)$`)
@@ -173,6 +245,20 @@ func (c *Config) Check() error {
 		if err := sv.check(); err != nil {
 			return fmt.Errorf("server %q: %w", sv.Name, err)
 		}
+	}
+	if len(c.Servers) > 0 && len(c.Drills) > 0 {
+		return errors.New("[[server]] and [[drill]] don't belong on the same machine: the test needs a private key, much disk space and time. Test the backups somewhere else")
+	}
+	drills := map[string]bool{}
+	for i := range c.Drills {
+		d := &c.Drills[i]
+		if err := d.Check(); err != nil {
+			return fmt.Errorf("drill %q: %w", d.Server, err)
+		}
+		if drills[d.Server] {
+			return fmt.Errorf("drill %q is defined twice", d.Server)
+		}
+		drills[d.Server] = true
 	}
 	if len(c.Servers) > 0 && !filepath.IsAbs(c.SpoolDir) {
 		return errors.New("spool_dir must be an absolute path")
@@ -246,11 +332,9 @@ func (s *Server) checkSchedule() (err error) {
 		return errors.New("night_hours must be between 1 and 24")
 	}
 	t.Window = time.Duration(s.NightHours) * time.Hour
-	day := slices.IndexFunc(weekdays, func(d string) bool { return strings.EqualFold(d, s.FullDay) })
-	if day < 0 {
-		return errors.New(`full_day must be a day such as "sunday"`)
+	if t.FullDay, err = weekday(s.FullDay); err != nil {
+		return fmt.Errorf("full_day %w", err)
 	}
-	t.FullDay = time.Weekday(day)
 	switch t.Dump = s.Dump; s.Dump {
 	case schedule.DumpOff, schedule.DumpDaily, schedule.DumpWeekly:
 	default:
@@ -261,10 +345,7 @@ func (s *Server) checkSchedule() (err error) {
 			return errors.New("backups must be kept for at least one day")
 		}
 	}
-	if s.PingURL != "" && !strings.HasPrefix(s.PingURL, "https://") && !strings.HasPrefix(s.PingURL, "http://") {
-		return errors.New("ping_url must start with https://")
-	}
-	return nil
+	return checkPing(s.PingURL)
 }
 
 var weekdays = []string{"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}

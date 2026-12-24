@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/ankasoft/pgstash/internal/backup"
 	"github.com/ankasoft/pgstash/internal/config"
 	"github.com/ankasoft/pgstash/internal/crypt"
+	"github.com/ankasoft/pgstash/internal/drill"
 	"github.com/ankasoft/pgstash/internal/notify"
 	"github.com/ankasoft/pgstash/internal/pg"
 	"github.com/ankasoft/pgstash/internal/repo"
@@ -45,16 +47,22 @@ func Run(ctx context.Context, c *config.Config, o Options, report func(Result)) 
 		}
 		report(Result{what, err, note})
 	}
-	_, err := crypt.ParseRecipients(c.Encryption.PublicKeys)
 	note := ""
-	if len(c.Encryption.PublicKeys) == 1 {
-		note = "only one key; add a recovery key in case you lose it"
+	if len(c.Drills) == 0 {
+		_, err := crypt.ParseRecipients(c.Encryption.PublicKeys)
+		if len(c.Encryption.PublicKeys) == 1 {
+			note = "only one key; add a recovery key in case you lose it"
+		}
+		add("encryption keys", err, note)
 	}
-	add("encryption keys", err, note)
 
 	r, err := c.Repo()
 	note = ""
-	if err == nil {
+	switch {
+	case err != nil:
+	case len(c.Drills) > 0:
+		note, err = drill.Access(ctx, r)
+	default:
 		note, err = Storage(ctx, r)
 	}
 	add("storage", err, note)
@@ -68,12 +76,20 @@ func Run(ctx context.Context, c *config.Config, o Options, report func(Result)) 
 		err = Notify(ctx, n)
 		note = "sent a test message"
 	case len(n.Channels()) == 0:
-		note = "none configured: nobody will hear about failed backups"
+		note = "none configured: nobody will hear about problems"
 	default:
 		note = strings.Join(n.Channels(), ", ")
 	}
 	add("notifications", err, note)
 
+	for i := range c.Drills {
+		d := &c.Drills[i]
+		if o.Server != "" && d.Server != o.Server {
+			continue
+		}
+		note, err := drill.Check(ctx, c, d, slog.New(slog.DiscardHandler))
+		add("restore test of "+d.Server, err, note)
+	}
 	for i := range c.Servers {
 		s := &c.Servers[i]
 		if o.Server != "" && s.Name != o.Server {

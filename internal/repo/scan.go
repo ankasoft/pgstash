@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,22 @@ import (
 type BadBackup struct {
 	Key string
 	Err error
+}
+
+// UnreadError means that a manifest could not be downloaded, so nothing is known about
+// that backup.
+type UnreadError struct{ Err error }
+
+func (e *UnreadError) Error() string { return e.Err.Error() }
+func (e *UnreadError) Unwrap() error { return e.Err }
+
+// Location returns the class and ID in the key of a bad backup.
+func (b BadBackup) Location() (class, id string, ok bool) {
+	p := strings.Split(b.Key, "/")
+	if len(p) < 4 || !ValidID(p[len(p)-2]) {
+		return "", "", false
+	}
+	return p[len(p)-4], p[len(p)-2], true
 }
 
 // Scan is everything storage holds for one server.
@@ -123,6 +140,7 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		return nil, err
 	}
 	byID, known := map[string]*Manifest{}, map[string]*Manifest{}
+	unread := map[Ref]bool{}
 	var good []*Manifest
 	for i, m := range ms {
 		if errs[i] == nil && known[m.ID] != nil {
@@ -131,6 +149,8 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 		if errs[i] != nil {
 			s.Unread = s.Unread || found[i].ref.Class != ClassDump
 			s.Bad = append(s.Bad, BadBackup{found[i].key, errs[i]})
+			var u *UnreadError
+			unread[found[i].ref] = errors.As(errs[i], &u)
 			continue
 		}
 		known[m.ID] = m
@@ -154,26 +174,29 @@ func (r *Repo) Scan(ctx context.Context, server string) (*Scan, error) {
 	}
 	for _, m := range good {
 		if err := checkChain(byID, m); err != nil {
+			if slices.ContainsFunc(m.Ancestors, func(a Ref) bool { return unread[a] }) {
+				err = &UnreadError{err}
+			}
 			s.Broken = append(s.Broken, m)
 			s.Bad = append(s.Bad, BadBackup{r.dir(m.Class, m.Server, m.ID) + ManifestName, err})
 			continue
 		}
 		s.Usable = append(s.Usable, m)
 	}
-	slices.SortFunc(s.Usable, func(a, b *Manifest) int {
-		if c := s.started(a).Compare(s.started(b)); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+	slices.SortFunc(s.Usable, func(a, b *Manifest) int { return s.Compare(a.Ref(), b.Ref()) })
 	r.cleanCache(server, known)
 	return s, nil
 }
 
+// Compare puts backups in the order in which they began.
+func (s *Scan) Compare(a, b Ref) int {
+	return cmp.Or(s.started(a).Compare(s.started(b)), strings.Compare(a.ID, b.ID))
+}
+
 // started returns when a backup began. If the clock was ahead then, it is when
 // storage received the backup. Otherwise it would stay the newest one for long.
-func (s *Scan) started(m *Manifest) time.Time {
-	t, stored := IDTime(m.ID), s.Stored[m.Ref()]
+func (s *Scan) started(ref Ref) time.Time {
+	t, stored := IDTime(ref.ID), s.Stored[ref]
 	if t.After(stored.Add(time.Minute)) {
 		return stored
 	}
@@ -221,8 +244,11 @@ func (r *Repo) load(ctx context.Context, ref Ref, key string, size int64) (*Mani
 		}
 	}
 	b, err := r.readSmall(ctx, key)
-	if err != nil {
+	if errors.Is(err, errTooLarge) {
 		return nil, err
+	}
+	if err != nil {
+		return nil, &UnreadError{err}
 	}
 	m, err := parse(b)
 	if err == nil && r.CacheDir != "" {

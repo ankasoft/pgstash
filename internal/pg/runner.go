@@ -59,6 +59,11 @@ type Owner struct{ UID, GID int }
 type Instance interface {
 	// SQL runs a psql script and returns its output and any warnings.
 	SQL(ctx context.Context, database, script string) (out, warnings string, err error)
+	// Program runs another client program of PostgreSQL. Its output is returned
+	// even if it fails.
+	Program(ctx context.Context, name, database string, args ...string) (out string, err error)
+	// Database returns the name of one that accepts connections.
+	Database() string
 	// Stop shuts the server down cleanly. Kill is safe to call afterwards.
 	Stop(ctx context.Context) error
 	Kill()
@@ -114,6 +119,38 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), toolError(ctx, name+" "+args[0], err, errs.String())
 }
 
+// ConnInfo names a database safely. Programs take a plain name that contains "=" for a
+// connection string, and could end up in another database.
+func ConnInfo(database string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(database) + "'"
+}
+
+// maintenance databases exist on nearly every server, but one of them may have been
+// removed or closed.
+var maintenance = []string{"postgres", "template1"}
+
+// sessionOptions win over settings that the backup has for a database or a role. A
+// time limit would end a long read, and code from the backup must not run just because
+// someone connects.
+const sessionOptions = "PGOPTIONS=-c event_triggers=off -c session_preload_libraries= -c local_preload_libraries=" +
+	" -c statement_timeout=0 -c transaction_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0" +
+	" -c default_transaction_read_only=off -c lc_messages=C" +
+	" -c client_encoding=SQL_ASCII" // which means unchanged: some values may not exist in another encoding
+
+// StartError means that a restored server ended before it accepted connections.
+type StartError struct {
+	Log  string
+	Code int // the exit status, or -1 if it is unknown
+}
+
+// ByItself reports whether the server gave up, and nobody stopped or killed it. If
+// memory runs out, Linux may kill only the process that replays the WAL.
+func (e *StartError) ByItself() bool {
+	return e.Code > 0 && e.Code < 125 && !strings.Contains(e.Log, "shutdown request") && !strings.Contains(e.Log, "terminated by signal 9")
+}
+
+func (e *StartError) Error() string { return "the restored server did not start:\n" + e.Log }
+
 var psqlArgs = []string{"-X", "-A", "-t", "-q", "-w", "-v", "ON_ERROR_STOP=1"}
 
 func serverArgs(o ServerOptions, socketDir string) []string {
@@ -134,17 +171,46 @@ func serverArgs(o ServerOptions, socketDir string) []string {
 	return args
 }
 
-// waitReady polls until the server accepts connections or exits.
-func waitReady(ctx context.Context, exited <-chan struct{}, ping func() error, log func() string) error {
+// refusedFor is how long a running server may refuse connections. Recovery can take
+// hours, but then it says that it isn't ready yet. Anything else than a clear refusal,
+// such as no answer at all, may take ten times as long.
+var refusedFor = time.Minute
+
+// waitReady polls until the server accepts connections or exits, and returns the
+// database that did.
+func waitReady(ctx context.Context, exited <-chan struct{}, ping func(ctx context.Context, database string) error, ended func() *StartError) (string, error) {
+	var refused time.Time
 	for {
-		if ping() == nil {
-			return nil
+		var errs []error
+		starting, clear := false, true
+		for _, db := range maintenance {
+			ctx, cancel := context.WithTimeout(ctx, time.Minute)
+			err := ping(ctx, db)
+			cancel()
+			if err == nil {
+				return db, nil
+			}
+			errs = append(errs, err)
+			s := err.Error()
+			clear = clear && strings.Contains(s, "FATAL:")
+			starting = starting || strings.Contains(s, "FATAL:  the database system is ")
+		}
+		limit := refusedFor
+		if !clear {
+			limit *= 10
+		}
+		if starting {
+			refused = time.Time{}
+		} else if refused.IsZero() {
+			refused = time.Now()
+		} else if time.Since(refused) > limit {
+			return "", fmt.Errorf("the restored server runs, but doesn't accept connections: %w", errors.Join(errs...))
 		}
 		select {
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return "", context.Cause(ctx)
 		case <-exited:
-			return errors.New("the restored server did not start:\n" + log())
+			return "", ended()
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

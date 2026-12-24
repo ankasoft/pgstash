@@ -89,7 +89,7 @@ func (j *job) dump(ctx context.Context, s *config.Server, w *repo.Writer, log *s
 	for i, name := range names {
 		d := DumpedDatabase{File: fmt.Sprintf("db%04d.dump", i+1), Name: name}
 		err := j.stream(ctx, w, d.File, false, log, "pg_dump", "--format=custom", "--compress="+s.Compression, "--no-password",
-			"--lock-wait-timeout=60s", "--dbname="+conninfo(name))
+			"--lock-wait-timeout=60s", "--dbname="+pg.ConnInfo(name))
 		if err != nil {
 			return fmt.Errorf("database %q: %w", name, err)
 		}
@@ -107,11 +107,6 @@ func (j *job) dump(ctx context.Context, s *config.Server, w *repo.Writer, log *s
 		return fmt.Errorf("publish backup: %w", err)
 	}
 	return nil
-}
-
-// conninfo names a database safely, whatever characters it contains.
-func conninfo(name string) string {
-	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(name) + "'"
 }
 
 // stream uploads the output of a program. The file counts only if the program

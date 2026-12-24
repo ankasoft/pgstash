@@ -34,6 +34,8 @@ const (
 	bucket    = "backups"
 	accessKey = "testkey"
 	secretKey = "testsecret" // for the throwaway service below, not a real secret
+
+	readerKey, readerSecret = "readerkey", "readersecret" // may only read
 )
 
 var (
@@ -77,6 +79,8 @@ func setup(m *testing.M) int {
 	}
 	cfg, _ := json.Marshal(map[string]any{"identities": []any{map[string]any{
 		"name": "test", "credentials": []any{map[string]string{"accessKey": accessKey, "secretKey": secretKey}}, "actions": []string{"Admin", "Read", "Write", "List", "Tagging"},
+	}, map[string]any{
+		"name": "reader", "credentials": []any{map[string]string{"accessKey": readerKey, "secretKey": readerSecret}}, "actions": []string{"Read", "List"},
 	}}})
 	cfgFile := filepath.Join(dir, "s3.json")
 	os.WriteFile(cfgFile, cfg, 0o644)

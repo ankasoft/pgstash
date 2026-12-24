@@ -31,7 +31,8 @@ Next to the classes there are two more prefixes. Neither may have a bucket lock:
 - `check/` holds a test object while `pgstash check` runs.
 - `restoring/<server>/<backup-id>/` holds a small object while that backup is being
   restored, on whatever machine. Old backups are not deleted while they are
-  restored. It is renewed every 12 hours, and stops counting after 3 days.
+  restored. It is renewed every 12 hours, and stops counting after 3 days. `pgstash
+  drill` does without it if its credentials can only read.
 
 A location without a `manifest.json` is an upload that failed or is still running.
 It is deleted when nothing has been added to it for 3 days.

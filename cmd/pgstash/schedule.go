@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -31,6 +32,9 @@ func runDue(ctx context.Context, args []string, log *slog.Logger) error {
 	c, err := config.Load(*cfg)
 	if err != nil {
 		return err
+	}
+	if len(c.Drills) > 0 {
+		return drillAll(ctx, c, c.Drills, true, log)
 	}
 	job.Clean() // a killed one may have left secrets behind
 	r, err := runner.New(c, version, log)
@@ -64,7 +68,7 @@ func scheduleCommand(ctx context.Context, args []string) error {
 		if err := systemd.Remove(ctx); err != nil {
 			return err
 		}
-		fmt.Println("Scheduled backups are off.")
+		fmt.Println("The schedule is off.")
 		return nil
 	}
 	path, err := filepath.Abs(*cfg)
@@ -75,7 +79,7 @@ func scheduleCommand(ctx context.Context, args []string) error {
 	os.Unsetenv(config.EnvAccessKeyID)
 	os.Unsetenv(config.EnvSecretAccessKey)
 	if err := check(ctx, []string{"--config", path}); err != nil {
-		return fmt.Errorf("%w. Scheduled backups were not switched on", err)
+		return fmt.Errorf("%w. The schedule was not switched on", err)
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -87,11 +91,15 @@ func scheduleCommand(ctx context.Context, args []string) error {
 	if err := systemd.Install(ctx, exe, path); err != nil {
 		return err
 	}
-	fmt.Println("\nScheduled backups are on.")
 	c, err := config.Load(path)
 	if err != nil {
 		return err
 	}
+	if len(c.Drills) > 0 {
+		fmt.Println("\nScheduled restore tests are on. The first one starts within 15 minutes; see pgstash status.")
+		return nil
+	}
+	fmt.Println("\nScheduled backups are on.")
 	for i := range c.Servers {
 		s := &c.Servers[i]
 		if len(runner.Status(c, s, time.Now()).Last) == 0 {
@@ -113,13 +121,17 @@ func status(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) == 1 {
-		if _, err := c.Server(pos[0]); err != nil {
+		if err := known(c, pos[0]); err != nil {
 			return err
 		}
 	}
-	bad, now := 0, time.Now()
+	now := time.Now()
 	if systemd.Available() && !systemd.Active(ctx) { // not a problem if cron does it
 		fmt.Print("The systemd timer is off. Switch it on with: pgstash schedule on\n\n")
+	}
+	bad, err := drillStatus(c, strings.Join(pos, ""), now)
+	if err != nil {
+		return err
 	}
 	for i := range c.Servers {
 		s := &c.Servers[i]

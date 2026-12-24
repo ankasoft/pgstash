@@ -28,6 +28,10 @@ public_keys = [
 # Receives a POST request with JSON: server, host, status, text and time.
 # webhook_url_file = "/etc/pgstash/webhook-url"       # chmod 600
 
+# To test on ANOTHER machine whether the backups can be restored, use a [[drill]]
+# section there instead of [[server]]. See "Test whether backups can be restored" in
+# the README.
+
 # One section per PostgreSQL server on this machine. It needs a user with the
 # REPLICATION attribute and a matching pg_hba.conf line:
 #

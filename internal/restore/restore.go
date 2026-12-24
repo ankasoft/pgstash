@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -46,6 +47,8 @@ type Options struct {
 	// NoStart stops after pg_verifybackup and leaves the files as they were on
 	// the original server.
 	NoStart bool
+
+	mark string // stagingMark by default
 }
 
 // Result describes a finished restore.
@@ -62,6 +65,8 @@ type Report struct {
 	Databases, Relations int
 	Rows                 int64
 	Warnings             []string
+	// Said is what PostgreSQL wrote while it read the data. It may contain some of it.
+	Said []string
 }
 
 // Run restores the last backup of a chain, which starts with a full backup. The
@@ -83,7 +88,16 @@ func existingParent(p string) string {
 	return filepath.Dir(p)
 }
 
-func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+// fetched is a data directory that was downloaded and verified.
+type fetched struct {
+	target string // where it should go
+	data   string // where it is
+	owner  pg.Owner
+	files  []string     // configuration that nothing uses
+	close  func() error // removes what is still in the working directory
+}
+
+func fetch(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (_ *fetched, err error) {
 	m := chain[len(chain)-1]
 	target, err := filepath.Abs(o.Target)
 	if err != nil {
@@ -97,7 +111,7 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 		return nil, err
 	}
 	target = filepath.Join(parent, filepath.Base(target))
-	work := target + ".pgstash-partial"
+	work := target + partial
 
 	if err := checkSpace(parent, chain, o.MinFree); err != nil {
 		return nil, err
@@ -111,12 +125,30 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := prepare(ctx, work, o.Runner)
+	unlock, err := prepare(ctx, work, o.mark, o.Runner)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	defer os.RemoveAll(work) // the finished directory is moved out of it
+	clean := func() error {
+		defer unlock()
+		if o.mark == trialMark {
+			// Without the directory, nobody would look for the container again.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := o.Runner.Reap(ctx); err != nil {
+				return errors.Join(fmt.Errorf("the container of the test could not be deleted: %w", err), empty(work, o.mark))
+			}
+		}
+		if err := os.RemoveAll(work); err != nil {
+			return fmt.Errorf("the restored data could not be deleted: %w", err)
+		}
+		return nil
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, clean())
+		}
+	}()
 
 	data := filepath.Join(work, "data")
 	var total int64
@@ -132,6 +164,17 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 	if err != nil {
 		return nil, err
 	}
+	return &fetched{target: target, data: data, owner: owner, files: files, close: clean}, nil
+}
+
+func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, log *slog.Logger) (*Result, error) {
+	m := chain[len(chain)-1]
+	f, err := fetch(ctx, r, chain, o, log)
+	if err != nil {
+		return nil, err
+	}
+	defer f.close() // the finished directory is moved out before
+	target, data, owner, files := f.target, f.data, f.owner, f.files
 	if o.NoStart {
 		unix.Sync()
 		if err := os.Rename(data, target); err != nil {
@@ -152,7 +195,7 @@ func run(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, l
 		return nil, err
 	}
 	log.Info("starting the restored server without network and reading all tables")
-	rep, err := tryOut(ctx, o.Runner, data, m, owner)
+	rep, err := tryOut(ctx, o.Runner, data, m, owner, readTables)
 	if err != nil && ctx.Err() == nil {
 		// Someone may need this data badly, and the download may have taken hours.
 		os.Remove(filepath.Join(data, "postmaster.pid")) // it was killed
@@ -248,7 +291,7 @@ func (e *UntestedError) Unwrap() error { return e.Err }
 // blocks without noticing and writes a new, matching manifest for the result.
 func fetchChain(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Options, work, data string, owner pg.Owner, log *slog.Logger) error {
 	verify := func(dir string, extra ...string) error {
-		return o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: append(extra, "--quiet", dir), Mounts: []pg.Mount{{Path: dir, ReadOnly: true}}, As: &owner})
+		return blameTool(o.Runner.Run(ctx, pg.Tool{Name: "pg_verifybackup", Args: append(extra, "--quiet", dir), Mounts: []pg.Mount{{Path: dir, ReadOnly: true}}, As: &owner}))
 	}
 	// The programs run as this account and must be able to enter and write here.
 	if os.Geteuid() != owner.UID {
@@ -282,7 +325,7 @@ func fetchChain(ctx context.Context, r *repo.Repo, chain []*repo.Manifest, o Opt
 	}
 	log.Info("combining", "parts", len(parts))
 	if err := o.Runner.Run(ctx, pg.Tool{Name: "pg_combinebackup", Args: append([]string{"--no-sync", "--output", data}, parts...), Mounts: []pg.Mount{{Path: work}}, As: &owner}); err != nil {
-		return err
+		return blameTool(err)
 	}
 	if os.Geteuid() != owner.UID {
 		err := filepath.WalkDir(data, func(p string, _ fs.DirEntry, err error) error {
@@ -359,13 +402,47 @@ func checkSpace(dir string, chain []*repo.Manifest, minFree int64) error {
 	return nil
 }
 
+const partial = ".pgstash-partial" // added to the name of the working directory
+
+// RemoveAbandoned deletes what a killed Try with this target left behind.
+func RemoveAbandoned(ctx context.Context, target string, r pg.Runner) error {
+	work := target + partial
+	if _, err := os.Lstat(work); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	unlock, err := prepare(ctx, work, trialMark, r)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return os.RemoveAll(work)
+}
+
+// empty deletes everything in a working directory but its mark.
+func empty(work, mark string) error {
+	es, err := os.ReadDir(work)
+	for _, e := range es {
+		if e.Name() != mark {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(work, e.Name())))
+		}
+	}
+	return err
+}
+
 // stagingMark is a file in every working directory. A directory without it was
 // not made by pgstash and is never removed.
 const stagingMark = ".pgstash-restore"
 
+// trialMark is the one of Try. A test must not delete what a real restore into the
+// same place left behind, and the other way round.
+const trialMark = ".pgstash-restore-test"
+
 // prepare creates and locks the working directory. Leftovers of a killed
 // restore are removed, but never those of one that is still running.
-func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err error) {
+func prepare(ctx context.Context, work, mark string, r pg.Runner) (unlock func(), err error) {
+	if mark == "" {
+		mark = stagingMark
+	}
 	busy := errors.New("another restore into this directory is running")
 	if d, err := os.Open(work); err == nil {
 		// Keep the lock until the new directory exists, so that two restores
@@ -386,12 +463,15 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 		if !os.SameFile(mine, now) {
 			return nil, busy
 		}
-		if _, err := os.Lstat(filepath.Join(work, stagingMark)); err != nil {
+		if _, err := os.Lstat(filepath.Join(work, mark)); err != nil {
 			if es, rerr := os.ReadDir(work); rerr != nil || len(es) > 0 {
-				return nil, fmt.Errorf("%s is in the way. pgstash didn't create it, so please move it away yourself", work)
+				return nil, fmt.Errorf("%s is in the way. It doesn't come from an earlier run of the same kind, so please move it away yourself", work)
 			}
 		}
 		if err := r.Reap(ctx); err != nil {
+			if mark == trialMark { // nobody needs this data. The mark makes the next test look for the container
+				err = errors.Join(err, empty(work, mark))
+			}
 			return nil, err
 		}
 		if err := os.RemoveAll(work); err != nil {
@@ -411,11 +491,37 @@ func prepare(ctx context.Context, work string, r pg.Runner) (unlock func(), err 
 		d.Close()
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(work, stagingMark), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(work, mark), nil, 0o600); err != nil {
 		d.Close()
 		return nil, err
 	}
 	return func() { d.Close() }, nil
+}
+
+var errNotOurs = errors.New("it is not the one that belongs to this backup")
+
+// blame marks what is wrong with the content of a file. Errors of the operating system
+// are about this machine. If the download itself failed, ReadFile reports that instead.
+func blame(err error) error {
+	var p *fs.PathError
+	if err == nil || errors.As(err, &p) {
+		return err
+	}
+	return &repo.DamagedError{Err: err}
+}
+
+// blameTool does the same for a program of PostgreSQL that found fault with the files.
+func blameTool(err error) error {
+	var e *exec.ExitError
+	switch {
+	case !errors.As(err, &e):
+		return err
+	case strings.Contains(err.Error(), "No space left"):
+		return &ServerError{"the disk is full", err}
+	case e.ExitCode() == 1: // docker itself uses other codes
+		return &ServerError{"some files of the backup are damaged", &repo.DamagedError{Err: err}}
+	}
+	return &ServerError{"a program that checks or combines the files could not do its work. Is Docker running?", err}
 }
 
 func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Identity, dir string, owner pg.Owner, wal bool) error {
@@ -456,7 +562,7 @@ func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Ide
 					return err
 				}
 				if got := hex.EncodeToString(h.Sum(nil)); got != m.Postgres.ManifestSHA256 {
-					return errors.New("it is not the one that belongs to this backup")
+					return errNotOurs
 				}
 				return nil
 			})
@@ -467,7 +573,7 @@ func download(ctx context.Context, r *repo.Repo, m *repo.Manifest, ids []age.Ide
 		steps = append(steps, step{walFile, x.untar("pg_wal", path.Ext(walFile))})
 	}
 	for _, s := range steps {
-		if err := r.ReadFile(ctx, m, s.file, ids, s.fn); err != nil {
+		if err := r.ReadFile(ctx, m, s.file, ids, func(r io.Reader) error { return blame(s.fn(r)) }); err != nil {
 			return err
 		}
 	}
@@ -580,6 +686,7 @@ func writeConfig(dir, final string, owner pg.Owner, prepared int) error {
 		"primary_conninfo = ''",
 		"max_logical_replication_workers = 0",
 		"autovacuum = off",
+		"event_triggers = off", // one for logins would run code from the backup
 		"ssl = off",
 		"logging_collector = off",
 		"log_destination = 'stderr'",
@@ -620,7 +727,7 @@ begin
  end loop;
 end $$;
 set enable_indexscan = off; set enable_indexonlyscan = off; set enable_bitmapscan = off;
-select format('select count(*) from %s', oid::regclass) from pg_class
+select format('select count(*) from only %s', oid::regclass) from pg_class
  where relkind in ('r','m','t') and relpersistence = 'p' and relispopulated
  and not exists (select from pg_locks where relation = pg_class.oid and mode = 'AccessExclusiveLock' and pid is null
   and database = (select oid from pg_database where datname = current_database()))
@@ -628,7 +735,9 @@ select format('select count(*) from %s', oid::regclass) from pg_class
 \gexec
 `
 
-func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owner pg.Owner) (*Report, error) {
+// tryOut starts the server and runs script in every database, and then more in the
+// same place.
+func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owner pg.Owner, script string, more ...func(ctx context.Context, in pg.Instance, db string, rep *Report) error) (*Report, error) {
 	in, err := r.Start(ctx, pg.ServerOptions{
 		DataDir: dir, ConfigFile: filepath.Join(dir, confFile), HBAFile: filepath.Join(dir, hbaFile),
 		IdentFile: filepath.Join(dir, identFile), Superuser: m.Postgres.Superuser, Owner: owner,
@@ -637,42 +746,58 @@ func tryOut(ctx context.Context, r pg.Runner, dir string, m *repo.Manifest, owne
 		return nil, err
 	}
 	defer in.Kill()
-	out, _, err := in.SQL(ctx, "postgres", "show data_directory;")
+	out, _, err := in.SQL(ctx, in.Database(), "show data_directory;")
 	if err != nil {
 		return nil, err
 	}
 	if got := strings.TrimSpace(out); got != dir {
 		return nil, fmt.Errorf("the restored server opened %q instead of %q", got, dir)
 	}
-	out, _, err = in.SQL(ctx, "postgres", "select system_identifier from pg_control_system();")
+	out, _, err = in.SQL(ctx, in.Database(), "select system_identifier from pg_control_system();")
 	if err != nil {
 		return nil, err
 	}
 	if got := strings.TrimSpace(out); got != m.Postgres.SystemIdentifier {
-		return nil, fmt.Errorf("the restored server has system identifier %s, the backup says %s", got, m.Postgres.SystemIdentifier)
+		return nil, &repo.DamagedError{Err: fmt.Errorf("the restored server has system identifier %s, the backup says %s", got, m.Postgres.SystemIdentifier)}
 	}
-	out, _, err = in.SQL(ctx, "postgres", "select datname from pg_database where datallowconn order by datname;")
+	rep := &Report{}
+	out, _, err = in.SQL(ctx, in.Database(), "select to_json(datname::text) from pg_database where not datallowconn and datname <> 'template0' order by datname;")
 	if err != nil {
 		return nil, err
 	}
-	rep := &Report{}
 	for db := range strings.Lines(out) {
-		db = strings.TrimSuffix(db, "\n")
-		counts, warn, err := in.SQL(ctx, db, readTables)
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("database %s was not read, because it doesn't allow connections", strings.TrimSpace(db)))
+	}
+	out, _, err = in.SQL(ctx, in.Database(), "select encode(textsend(datname::text), 'hex') from pg_database where datallowconn order by datname;")
+	if err != nil {
+		return nil, err
+	}
+	for db := range strings.Lines(out) {
+		name, err := hex.DecodeString(strings.TrimSpace(db)) // it may contain anything, even a new line
+		if err != nil {
+			return nil, err
+		}
+		db = string(name)
+		counts, warn, err := in.SQL(ctx, db, script)
 		if err != nil {
 			return nil, fmt.Errorf("read database %q: %w", db, err)
 		}
 		rep.Databases++
 		if warn != "" {
-			rep.Warnings = append(rep.Warnings, warn)
+			rep.Said = append(rep.Said, warn)
 		}
-		for c := range strings.FieldsSeq(counts) {
-			n, err := strconv.ParseInt(c, 10, 64)
+		for c := range strings.Lines(counts) {
+			n, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(c), "COPY "), 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("read database %q: unexpected output %q", db, c)
 			}
 			rep.Relations++
 			rep.Rows += n
+		}
+		for _, f := range more {
+			if err := f(ctx, in, db, rep); err != nil {
+				return nil, fmt.Errorf("check database %q: %w", db, err)
+			}
 		}
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, time.Hour) // the final checkpoint can take long

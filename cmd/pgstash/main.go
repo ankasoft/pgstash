@@ -51,13 +51,17 @@ Usage:
                                            or a dump made with pg_dump
   pgstash list <server>                    list the backups of a server
   pgstash restore <server> [flags]         restore a backup into a new directory
+  pgstash drill [server] [flags]           on another machine: restore the newest backup, test
+                                           it and delete it. Fails with status 1 if the backup
+                                           is bad, and 2 if the test could not be done
   pgstash prune <server> [--dry-run]       delete expired backups now; the schedule does
                                            this once a day
-  pgstash run                              take the backups that are due; for the timer
+  pgstash run                              take the backups, or do the tests, that are due;
+                                           for the timer
   pgstash version
 
 Every command except keygen and version accepts --config (default ` + defaultConfig + `).
-Run "pgstash restore -h" for the restore flags.
+Run "pgstash restore -h" or "pgstash drill -h" for their flags.
 `
 
 type usageError struct{ msg string }
@@ -70,6 +74,7 @@ func main() {
 	err := run(ctx, os.Args[1:])
 	stop()
 	var ue usageError
+	var ee exitError
 	switch {
 	case err == nil, errors.Is(err, flag.ErrHelp):
 	case errors.As(err, &ue):
@@ -77,6 +82,9 @@ func main() {
 		os.Exit(2)
 	default:
 		fmt.Fprintln(os.Stderr, "pgstash:", err)
+		if errors.As(err, &ee) {
+			os.Exit(ee.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -104,6 +112,8 @@ func run(ctx context.Context, args []string) error {
 		return list(ctx, args)
 	case "restore":
 		return runRestore(ctx, args, log)
+	case "drill":
+		return runDrill(ctx, args, log)
 	case "run":
 		return runDue(ctx, args, log)
 	case "schedule":
@@ -120,6 +130,9 @@ func run(ctx context.Context, args []string) error {
 		}
 		if !terminal() {
 			return errors.New("the terminal UI needs a terminal")
+		}
+		if c, err := config.Load(*cfg); err == nil && len(c.Drills) > 0 {
+			return errors.New("this machine tests backups, which has no terminal UI yet. See pgstash status, and pgstash drill")
 		}
 		return ui.Run(ctx, *cfg, version)
 	case "job": // started by the terminal UI
@@ -372,7 +385,7 @@ func runRestore(ctx context.Context, args []string, log *slog.Logger) error {
 		return nil
 	}
 	fmt.Printf("Read %d rows in %d tables of %d databases without errors.\n\n", res.Report.Rows, res.Report.Relations, res.Report.Databases)
-	for _, w := range res.Report.Warnings {
+	for _, w := range append(res.Report.Warnings, res.Report.Said...) {
 		fmt.Printf("PostgreSQL warned:\n%s\n\n", w)
 	}
 	fmt.Printf("Data directory:  %s\n", res.Dir)
@@ -417,6 +430,15 @@ func pick(ms []*repo.Manifest, bad []repo.BadBackup, id string) (*repo.Manifest,
 	return nil, fmt.Errorf("no backup with ID %s", id)
 }
 
+// known returns an error if the configuration doesn't name the server.
+func known(c *config.Config, name string) error {
+	if slices.ContainsFunc(c.Drills, func(d config.Drill) bool { return d.Server == name }) {
+		return nil
+	}
+	_, err := c.Server(name)
+	return err
+}
+
 func check(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	cfg := fs.String("config", defaultConfig, "configuration `file`")
@@ -431,7 +453,7 @@ func check(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) == 1 {
-		if _, err := c.Server(pos[0]); err != nil {
+		if err := known(c, pos[0]); err != nil {
 			return err
 		}
 	}

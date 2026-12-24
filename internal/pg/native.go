@@ -114,6 +114,7 @@ type nativeInstance struct {
 	cmd       *exec.Cmd
 	sock      string
 	superuser string
+	database  string
 	log       *tail
 	exited    chan struct{}
 	err       error
@@ -142,23 +143,36 @@ func (n *Native) Start(ctx context.Context, o ServerOptions) (Instance, error) {
 		i.err = runTied(i.cmd)
 		close(i.exited)
 	}()
-	ping := func() error { _, _, err := i.SQL(ctx, "postgres", "select 1"); return err }
-	if err := waitReady(ctx, i.exited, ping, i.log.String); err != nil {
+	ping := func(ctx context.Context, db string) error { _, _, err := i.SQL(ctx, db, "select 1"); return err }
+	if i.database, err = waitReady(ctx, i.exited, ping, func() *StartError { return &StartError{i.log.String(), i.cmd.ProcessState.ExitCode()} }); err != nil {
 		i.Kill()
 		return nil, err
 	}
 	return i, nil
 }
 
+func (i *nativeInstance) Database() string { return i.database }
+
 func (i *nativeInstance) SQL(ctx context.Context, database, script string) (string, string, error) {
 	var out bytes.Buffer
 	var errs tail
-	cmd := exec.CommandContext(ctx, i.n.path("psql"), append(psqlArgs, "-h", i.sock, "-p", "5432", "-U", i.superuser, "-d", database)...)
-	cmd.Env = append(Environ(), "LC_MESSAGES=C")
+	cmd := exec.CommandContext(ctx, i.n.path("psql"), append(slices.Clone(psqlArgs), "-h", i.sock, "-p", "5432", "-U", i.superuser, "-d", ConnInfo(database))...)
+	cmd.Env = append(Environ(), "LC_MESSAGES=C", sessionOptions)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewBufferString(script), &out, &errs
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	return out.String(), errs.String(), toolError(ctx, "psql", err, errs.String())
+}
+
+func (i *nativeInstance) Program(ctx context.Context, name, database string, args ...string) (string, error) {
+	var out bytes.Buffer
+	var errs tail
+	cmd := exec.CommandContext(ctx, i.n.path(name), append(append([]string{"-h", i.sock, "-p", "5432", "-U", i.superuser}, args...), ConnInfo(database))...)
+	cmd.Env = append(Environ(), "LC_MESSAGES=C", sessionOptions)
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	cmd.WaitDelay = 10 * time.Second
+	err := cmd.Run()
+	return out.String(), toolError(ctx, name, err, errs.String())
 }
 
 func (i *nativeInstance) Stop(ctx context.Context) error {
